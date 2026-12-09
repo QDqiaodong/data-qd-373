@@ -23,13 +23,47 @@ def query(stream, request):
     return json.loads(stream.readline())
 
 
-def refresh(proc, stream, matches):
-    proc.send_signal(signal.SIGHUP)
-    end = time.monotonic() + 3
+def reload_status(stream):
+    return query(stream, {'reload_status': True})
+
+
+def wait_for_reload(stream, attempt=None, state=None, revision=None, timeout=5):
+    """Poll ``reload_status`` until the given attempt/state/revision match."""
+    end = time.monotonic() + timeout
+    last = None
     while time.monotonic() < end:
-        result = query(stream, {'status': True})
-        if matches(result):
-            return result
+        last = reload_status(stream)
+        if (attempt is None or last['attempt'] == attempt) \
+                and (state is None or last['state'] == state) \
+                and (revision is None or last['revision'] == revision):
+            return last
+        time.sleep(0.01)
+    raise TimeoutError(
+        f'no reload match attempt={attempt} state={state} revision={revision}: {last}')
+
+
+def refresh(proc, stream, matches, timeout=5):
+    """Send SIGHUP and return the legacy ``status`` receipt when `matches` holds.
+
+    Reloads are accepted asynchronously: the signal first opens a new attempt
+    in the ``loading`` state and the attempt reaches ``ready``/``rejected``
+    later.  This waits for the attempt triggered by this signal to terminate
+    before evaluating the predicate, matching the original helper's meaning.
+    """
+    try:
+        expected = reload_status(stream)['attempt'] + 1
+    except (OSError, json.JSONDecodeError):
+        expected = None
+
+    proc.send_signal(signal.SIGHUP)
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        current = reload_status(stream)
+        if expected is None or current['attempt'] >= expected:
+            if current['state'] != 'loading':
+                result = query(stream, {'status': True})
+                if matches(result):
+                    return result
         time.sleep(0.01)
     raise TimeoutError('no matching reload receipt')
 
@@ -54,3 +88,5 @@ def station():
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=3)
+                if proc.stdout is not None:
+                    proc.stdout.close()
