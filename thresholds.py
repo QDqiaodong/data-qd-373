@@ -34,6 +34,15 @@ backfill is accepted at a time; a second request is answered
 ``backfill_busy`` while the first is still in flight.  The compressed stream
 is spooled outside DIR in a bounded file, which keeps the RSS growth small and
 keeps the DIR 512 KiB budget entirely for the persistent document.
+
+With ``--standby-state-dir`` and ``--state-route-dir`` the persistent document
+can additionally be relocated once, online, from the original disk to an empty
+standby disk.  A ``{"relocate": true}`` request copies the document to the new
+disk while business requests keep committing to the old one, then atomically
+flips a tiny routing document in the control directory so the standby becomes
+the single eligible storage.  A forced kill at any phase resumes exactly one
+complete result; after the flip a missing standby refuses startup even when
+the old disk still looks usable.
 """
 import argparse
 import copy
@@ -45,7 +54,9 @@ import re
 import select
 import signal
 import struct
+import sys
 import tempfile
+import time
 import zlib
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 from threading import BoundedSemaphore, Event, Lock, Thread
@@ -58,10 +69,22 @@ READ_TICK = 0.02
 
 STATE_FILE_NAME = 'state.json'
 STATE_TMP_NAME = 'state.tmp'
+ROUTE_FILE_NAME = 'route.json'
+ROUTE_TMP_NAME = 'route.tmp'
 MAX_DEVICES = 16
 QUEUE_CAPACITY = 64
 MAX_ID = (1 << 63) - 1
 SIZE_LIMIT = 512 * 1024
+# The control directory only ever holds the tiny routing document plus its
+# fixed rename temp file; it carries no instrument or alert data.
+ROUTE_SIZE_LIMIT = 8 * 1024
+
+# Test-only gate on the standby disk's first durable write.  When the
+# environment variable names a directory, a ``hold`` marker inside it parks
+# the relocation before the very first standby persist until the marker is
+# removed; a ``fail`` marker makes that first write fail explicitly so the
+# recoverable relocate_failed path is reachable.  Production never sets it.
+STANDBY_HOOK_VAR = 'THRESHOLDS_STANDBY_HOOK'
 
 # Backfill wire limits: one zlib stream of at most this many compressed bytes,
 # expanding to 1..MAX_BACKFILL_SAMPLES big-endian signed 32-bit integers.
@@ -111,6 +134,14 @@ class ProtocolError(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
+
+
+class StorageRecoveryError(Exception):
+    """Raised at startup when no single complete storage result can resume."""
+
+
+class StandbyWriteError(Exception):
+    """An explicit failure of the standby disk before it earns write rights."""
 
 
 def validate_submit(payload):
@@ -261,24 +292,166 @@ class StateStore:
     On disk the state is bounded: at most 16 device records (each keeping
     only its latest accepted reply), at most 64 queued alerts and at most 64
     events in one frozen audit view.
+
+    When ``standby_dir`` and ``route_dir`` are supplied alongside the primary
+    directory, the same document can be moved once, online, to the standby
+    disk.  The small control directory identifies which disk is eligible to
+    carry business state across restarts; the move itself is a background
+    copy whose first standby write never blocks a business request.
     """
 
-    def __init__(self, directory):
-        self.dir = Path(directory)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        # One gateway process owns a directory by contract; the threading lock
-        # serializes its connections and the atomic document replace makes
-        # restart recovery safe.
+    def __init__(self, primary_dir, standby_dir=None, route_dir=None):
+        self.primary_dir = Path(primary_dir)
+        # ``dir`` keeps naming the disk that originally owned the service;
+        # ``active_dir`` names the one currently eligible to take business.
+        self.dir = self.primary_dir
+        self.standby_dir = Path(standby_dir) if standby_dir is not None else None
+        self.route_dir = Path(route_dir) if route_dir is not None else None
+        self._relocation_enabled = self.standby_dir is not None
+        # One gateway process owns this directory group by contract; the
+        # threading lock serializes its connections and the atomic document
+        # replace makes restart recovery safe.
         self._lock = Lock()
         # Only one backfill may be in flight at a time, including while an
         # instrument is still streaming (before its write side reaches EOF).
         self._backfill_lock = Lock()
+        # A relocation is a single one-way move: this lock serializes the
+        # request that starts it with the thread doing the copy.
+        self._relocate_lock = Lock()
+        self._moving = False
+        self._active_role = 'primary'
+        # The eligible disk starts as the primary; recovery may repoint both
+        # of these at the standby before the first request is served.
+        self.active_dir = self.primary_dir
+        self.state = self._open_storage()
+
+    # ----------------------------------------------------------- storage open
+
+    def _open_storage(self):
+        """Recover the one complete result left by a previous incarnation.
+
+        The control directory decides which disk is eligible.  A route of
+        ``standby`` means the relocation already committed: the standby disk
+        is the sole business storage and the gateway must refuse to start
+        without it even when the primary still holds a usable-looking copy.
+        """
+        if not self._relocation_enabled:
+            self.primary_dir.mkdir(parents=True, exist_ok=True)
+            self._remove_state_tmp(self.primary_dir)
+            return self._load(self.primary_dir)
+
+        # Existing entries must be directories before anything is created.
+        for directory in (self.primary_dir, self.standby_dir, self.route_dir):
+            if directory.exists() and not directory.is_dir():
+                raise StorageRecoveryError(f'{directory} is not a directory')
+        self._check_directory_separation()
+
+        route_path = self.route_dir / ROUTE_FILE_NAME
+        if route_path.exists():
+            role = self._read_route(route_path)
+            if role not in ('primary', 'standby'):
+                raise StorageRecoveryError(
+                    f'unknown active disk in {ROUTE_FILE_NAME}')
+        else:
+            # First ever enable: the service continues on the original disk.
+            role = 'primary'
+
+        if role == 'standby':
+            # The new disk is the only valid business storage now; the old
+            # disk is never consulted and a missing/unreadable standby (or
+            # one without its committed document) is a hard startup failure,
+            # even if the primary still looks healthy.  The standby directory
+            # must not be created here.
+            standby_doc = self.standby_dir / STATE_FILE_NAME
+            if not standby_doc.exists():
+                raise StorageRecoveryError('standby storage is unavailable')
+            self._remove_state_tmp(self.standby_dir)
+            state = self._load(self.standby_dir)
+            self.active_dir = self.standby_dir
+            self._active_role = 'standby'
+            return state
+
+        # Route still names the primary (or this is the first enable).
+        if not self.primary_dir.exists():
+            raise StorageRecoveryError('primary storage is unavailable')
+        self.route_dir.mkdir(parents=True, exist_ok=True)
+        self.standby_dir.mkdir(parents=True, exist_ok=True)
+        self.primary_dir.mkdir(parents=True, exist_ok=True)
+        self._remove_state_tmp(self.primary_dir)
+        state = self._load(self.primary_dir)
+        # A previous process may have been killed while moving.  The route
+        # is the authority and it still names the primary, so anything on
+        # the standby is an uncommitted, superseded copy: discard its fixed
+        # temp file and any whole document so the empty-disk precondition
+        # holds for a fresh relocation attempt.  A forced kill at any point
+        # before the route flip therefore resumes the one complete primary
+        # result without operator intervention.
+        self._remove_state_tmp(self.standby_dir)
+        standby_doc = self.standby_dir / STATE_FILE_NAME
+        if standby_doc.exists():
+            standby_doc.unlink()
+        if not route_path.exists() and any(self.standby_dir.iterdir()):
+            # On the very first arming the new disk must have been empty; an
+            # unknown leftover there is a configuration mistake, not a
+            # recoverable move artifact.
+            raise StorageRecoveryError('standby state directory must be empty')
+        self.active_dir = self.primary_dir
+        return state
+
+    def _check_directory_separation(self):
+        """The three directories must be distinct and not nested."""
+        resolved = [self.primary_dir.resolve(), self.standby_dir.resolve(),
+                    self.route_dir.resolve()]
+        if len(set(resolved)) != 3:
+            raise StorageRecoveryError(
+                'the three storage directories must be distinct')
+        for outer in resolved:
+            for inner in resolved:
+                if inner != outer and outer in inner.parents:
+                    raise StorageRecoveryError(
+                        'storage directories must not contain one another')
+
+    @staticmethod
+    def _remove_state_tmp(directory):
         # A process killed mid-write may have left the fixed temp file.
         try:
-            (self.dir / STATE_TMP_NAME).unlink()
+            (directory / STATE_TMP_NAME).unlink()
         except FileNotFoundError:
             pass
-        self.state = self._load()
+
+    def _read_route(self, route_path):
+        try:
+            with route_path.open('rb') as stream:
+                doc = json.loads(stream.read(ROUTE_SIZE_LIMIT + 1))
+        except (OSError, ValueError) as exc:
+            raise StorageRecoveryError(
+                f'unreadable {ROUTE_FILE_NAME}: {exc}') from exc
+        if type(doc) is not dict or set(doc) != {'active'}:
+            raise StorageRecoveryError(
+                f'{ROUTE_FILE_NAME} must contain exactly one active field')
+        role = doc['active']
+        if role not in ('primary', 'standby'):
+            raise StorageRecoveryError(
+                f'{ROUTE_FILE_NAME} names an unknown disk')
+        return role
+
+    def _write_route(self, role):
+        """Atomically publish the eligible disk in the control directory."""
+        payload = json.dumps({'active': role},
+                             separators=(',', ':')).encode('utf-8')
+        if len(payload) > ROUTE_SIZE_LIMIT:
+            raise StorageRecoveryError('route document exceeds size limit')
+        tmp_path = self.route_dir / ROUTE_TMP_NAME
+        with tmp_path.open('wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, self.route_dir / ROUTE_FILE_NAME)
+        route_fd = os.open(self.route_dir, os.O_RDONLY)
+        try:
+            os.fsync(route_fd)
+        finally:
+            os.close(route_fd)
 
     def begin_backfill(self):
         """Take the single backfill slot; False means another is in flight."""
@@ -297,8 +470,8 @@ class StateStore:
             'audit': None,          # None or frozen [reply, ...] in offset order
         }
 
-    def _load(self):
-        path = self.dir / STATE_FILE_NAME
+    def _load(self, directory):
+        path = directory / STATE_FILE_NAME
         if not path.exists():
             return self._fresh_state()
         with path.open('rb') as stream:
@@ -317,16 +490,21 @@ class StateStore:
         return doc
 
     def _persist_locked(self):
-        """Atomically replace state.json; caller holds ``self._lock``."""
+        """Atomically replace state.json on the currently eligible disk.
+
+        Caller holds ``self._lock`` so every business transition lands on the
+        active disk exactly once, including a transition committed while a
+        relocation is copying an earlier snapshot.
+        """
         payload = json.dumps(
             self.state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-        tmp_path = self.dir / STATE_TMP_NAME
+        tmp_path = self.active_dir / STATE_TMP_NAME
         with tmp_path.open('wb') as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_path, self.dir / STATE_FILE_NAME)
-        directory_fd = os.open(self.dir, os.O_RDONLY)
+        os.replace(tmp_path, self.active_dir / STATE_FILE_NAME)
+        directory_fd = os.open(self.active_dir, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
@@ -585,6 +763,179 @@ class StateStore:
             if self.state['audit'] is not None:
                 self.state['audit'] = None
                 self._persist_locked()
+
+    # ----------------------------------------------------------- relocation
+
+    def storage_status(self):
+        """Report only the disk currently eligible to take business state."""
+        with self._lock:
+            return {'active': self._active_role, 'moving': self._moving}
+
+    def relocate(self):
+        """Start the one-way move to the standby disk.
+
+        Returns the terminal reply dict (``{"active": "standby"}`` on
+        success or a wire ``{"error": ...}`` document).  The heavy copy runs
+        in a background thread so the requesting connection stays free and a
+        second request observes ``relocate_busy`` while the move is in flight.
+        """
+        if not self._relocation_enabled:
+            return {'error': 'relocate_unavailable'}
+
+        with self._lock:
+            # A completed move is idempotent and must be answerable even while
+            # the single relocation slot happens to be held: the repeat
+            # returns the original success receipt.
+            if self._active_role == 'standby':
+                return {'active': 'standby'}
+
+        # Non-blocking claim of the single relocation slot.  Acquiring it
+        # proves no move is active: a completed move never holds this lock,
+        # and the standby check above already handled the idempotent repeat.
+        if not self._relocate_lock.acquire(blocking=False):
+            return {'error': 'relocate_busy'}
+        with self._lock:
+            self._moving = True
+
+        thread = Thread(target=self._run_relocation, name='state-relocate',
+                        daemon=True)
+        thread.start()
+        thread.join()
+        # ``join`` returning means the worker cleared ``moving`` and released
+        # the slot lock, so this read observes only a terminal role.
+        with self._lock:
+            if self._active_role == 'standby':
+                return {'active': 'standby'}
+            return {'error': 'relocate_failed'}
+
+    def _run_relocation(self):
+        """Copy the document to the standby disk and flip the route once."""
+        try:
+            self._copy_to_standby()
+            copy_failed = False
+        except (StandbyWriteError, OSError, ValueError):
+            copy_failed = True
+        # All state flags settle under the business lock; only the slot lock
+        # is released afterwards, so a joined relocate call never observes a
+        # stale ``moving`` value.
+        with self._lock:
+            if not copy_failed:
+                # From here on the route is the only authority: make the
+                # standby the single eligible disk while business
+                # transitions are paused, then resume writes on the new disk.
+                if self._flip_route_to_standby():
+                    self.dir = self.standby_dir
+                    self.active_dir = self.standby_dir
+                    self._active_role = 'standby'
+                else:
+                    # The route could not name the standby; the primary
+                    # document was never superseded and a repaired move can
+                    # be retried.
+                    copy_failed = True
+            if copy_failed:
+                # An explicit or I/O failure before the standby earned write
+                # rights leaves every confirmed state on the primary disk.
+                self._active_role = 'primary'
+            self._moving = False
+        self._relocate_lock.release()
+
+    def _flip_route_to_standby(self):
+        """Publish ``standby`` in the control directory; caller holds the lock.
+
+        Returns True only when the route durably names the standby.  If an
+        I/O error happens around the atomic replace, the route document is
+        re-read: its rename is all-or-nothing so it names either the old
+        ``primary`` (rollback, return False) or a complete ``standby``
+        (commit, return True) — never a torn value.
+        """
+        try:
+            self._write_route('standby')
+            return True
+        except OSError:
+            route_path = self.route_dir / ROUTE_FILE_NAME
+            try:
+                on_disk = self._read_route(route_path)
+            except (OSError, StorageRecoveryError):
+                return False
+            return on_disk == 'standby'
+
+    def _copy_to_standby(self):
+        """First standby snapshot outside the business lock, then a final
+        locked catch-up so every confirmed transition is on the new disk.
+
+        The very first durable standby write goes through the test gate and
+        happens while business requests keep committing to the primary disk,
+        which is what keeps their loopback latency inside one second.
+        """
+        with self._lock:
+            snapshot = copy.deepcopy(self.state)
+        self._persist_document(self.standby_dir, snapshot, first=True)
+
+        with self._lock:
+            if self._active_role != 'primary':
+                return
+            # Catch up anything committed on the primary while the first
+            # snapshot was in flight; the lock means no transition can be lost.
+            self._persist_document(self.standby_dir, self.state)
+
+    @staticmethod
+    def _standby_first_write_gate(directory):
+        """Test-only gate around the first durable write to ``directory``.
+
+        A ``hold`` marker in the hook directory parks the relocation here
+        (the real deployment never sets the environment variable); removing
+        it lets the write proceed.  A ``fail`` marker makes this first write
+        fail explicitly, exercising the recoverable ``relocate_failed`` path.
+        """
+        hook = os.environ.get(STANDBY_HOOK_VAR)
+        if not hook:
+            return
+        hook_dir = Path(hook)
+        hold = hook_dir / 'hold'
+        fail = hook_dir / 'fail'
+        try:
+            if fail.exists():
+                raise StandbyWriteError('standby write failed on demand')
+            end = time.monotonic() + 30
+            while hold.exists():
+                if fail.exists():
+                    raise StandbyWriteError('standby write failed on demand')
+                time.sleep(0.005)
+                if time.monotonic() >= end:
+                    raise StandbyWriteError('standby write gate timed out')
+            if fail.exists():
+                raise StandbyWriteError('standby write failed on demand')
+        except OSError as exc:
+            if isinstance(exc, StandbyWriteError):
+                raise
+            raise StandbyWriteError(str(exc)) from exc
+
+    def _persist_document(self, directory, document, first=False):
+        """Atomically write ``document`` into ``directory``'s state.json."""
+        if first:
+            self._standby_first_write_gate(directory)
+        payload = json.dumps(
+            document, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        tmp_path = directory / STATE_TMP_NAME
+        try:
+            with tmp_path.open('wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp_path, directory / STATE_FILE_NAME)
+            directory_fd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            # A failed attempt must leave the "empty new disk" precondition
+            # intact so a repaired disk can be retried directly.
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
 
 
 class Attempt:
@@ -966,6 +1317,16 @@ class Session(StreamRequestHandler):
         if keys == {'audit_after'}:
             return {'event': store.audit_after(request['audit_after'])}
 
+        if keys == {'relocate'}:
+            if request['relocate'] is not True:
+                raise ValueError('expected {"relocate": true}')
+            return store.relocate()
+
+        if keys == {'storage_status'}:
+            if request['storage_status'] is not True:
+                raise ValueError('expected {"storage_status": true}')
+            return store.storage_status()
+
         return _STATEFUL_UNHANDLED
 
     def evaluate(self, request):
@@ -1025,9 +1386,29 @@ def main():
     parser.add_argument('--state-dir', type=Path, default=None,
                         help='enable persistent retryable submit and alert '
                              'delivery in DIR (reusable across restarts)')
+    parser.add_argument('--standby-state-dir', type=Path, default=None,
+                        help='empty directory on the replacement disk that '
+                             'receives the state during a one-way relocation')
+    parser.add_argument('--state-route-dir', type=Path, default=None,
+                        help='small control directory identifying the disk '
+                             'currently eligible to carry business state')
     args = parser.parse_args()
 
-    store = StateStore(args.state_dir) if args.state_dir is not None else None
+    standby, route = args.standby_state_dir, args.state_route_dir
+    if (standby is None) != (route is None):
+        parser.error('--standby-state-dir and --state-route-dir must be '
+                     'supplied together')
+    if standby is not None and args.state_dir is None:
+        parser.error('--standby-state-dir and --state-route-dir require '
+                     '--state-dir')
+
+    try:
+        store = StateStore(args.state_dir, standby_dir=standby,
+                           route_dir=route) if args.state_dir is not None \
+            else None
+    except (StorageRecoveryError, ValueError) as exc:
+        print(f'gateway refused to start: {exc}', file=sys.stderr)
+        raise SystemExit(2)
     with Gateway(args.rules, args.port, store=store) as server:
         signal.signal(signal.SIGHUP, server.handle_sighup)
         print(server.server_address[1], flush=True)
