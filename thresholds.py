@@ -12,8 +12,19 @@ binding is bound to the revision that served it; if any later effective
 revision removes the station the binding is permanently revoked, even if the
 same station name returns in a subsequent revision.  A new ``watch`` is
 required before sampling can continue.
+
+With ``--state-dir DIR`` the gateway additionally serves a persistent,
+retryable delivery protocol on the same newline JSON stream: ``submit`` keeps
+per-instrument consecutive ids and stores the first decision verbatim,
+``next``/``ack`` implement a bounded alert queue with idempotent ack retries,
+and ``audit``/``audit_after`` maintain one frozen review snapshot.  All of
+that state lives in one atomically replaced document inside DIR, so a forced
+termination leaves only complete state and every interrupted request can be
+retried with its original payload.  The legacy ``watch``/``sample`` path is
+unchanged and legacy ``sample`` never enters the alert queue.
 """
 import argparse
+import copy
 from dataclasses import dataclass
 import json
 import os
@@ -29,6 +40,15 @@ NAME = re.compile(r'[a-z0-9_-]{1,32}')
 MAX_LINE = 1024
 MAX_RULE_BYTES = 8192
 READ_TICK = 0.02
+
+STATE_FILE_NAME = 'state.json'
+STATE_TMP_NAME = 'state.tmp'
+MAX_DEVICES = 16
+QUEUE_CAPACITY = 64
+MAX_ID = (1 << 63) - 1
+SIZE_LIMIT = 512 * 1024
+
+_STATEFUL_UNHANDLED = object()
 
 
 @dataclass(frozen=True)
@@ -61,6 +81,244 @@ def load(path):
     return parse_rules(raw)
 
 
+class ProtocolError(Exception):
+    """A business-rule rejection whose wire reply is ``{"error": code}``."""
+
+    __slots__ = ('code',)
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def validate_submit(payload):
+    """Validate a ``submit`` inner object against the wire contract."""
+    if type(payload) is not dict or set(payload) != {
+            'instrument', 'id', 'station', 'value'}:
+        raise ValueError(
+            'submit requires exactly instrument, id, station and value')
+    instrument = payload['instrument']
+    station = payload['station']
+    number = payload['id']
+    value = payload['value']
+    if type(instrument) is not str or not NAME.fullmatch(instrument):
+        raise ValueError('invalid instrument name')
+    if type(station) is not str or not NAME.fullmatch(station):
+        raise ValueError('invalid station name')
+    if type(number) is not int or not 1 <= number <= MAX_ID:
+        raise ValueError('id must be an integer from 1 to 2^63-1')
+    if type(value) is not int or abs(value) > 1_000_000:
+        raise ValueError('value must be an integer within the sample range')
+    return instrument, number, station, value
+
+
+class StateStore:
+    """Persistent state for the retryable submit/alert/audit protocol.
+
+    The whole document is rewritten atomically (fixed temp file, fsync,
+    ``os.replace``, directory fsync) on every state transition.  A forced
+    kill can therefore never expose a torn document: after restart the last
+    complete state is loaded and the original request can be retried.  The
+    in-memory lock makes each check-and-commit sequence atomic across
+    connections, which is what makes the final queue slot have exactly one
+    winner.
+
+    On disk the state is bounded: at most 16 device records (each keeping
+    only its latest accepted reply), at most 64 queued alerts and at most 64
+    events in one frozen audit view.
+    """
+
+    def __init__(self, directory):
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        # One gateway process owns a directory by contract; the threading lock
+        # serializes its connections and the atomic document replace makes
+        # restart recovery safe.
+        self._lock = Lock()
+        # A process killed mid-write may have left the fixed temp file.
+        try:
+            (self.dir / STATE_TMP_NAME).unlink()
+        except FileNotFoundError:
+            pass
+        self.state = self._load()
+
+    def _fresh_state(self):
+        return {
+            'next_offset': 0,        # offset assigned to the next alert
+            'last_acked': 0,        # offset of the most recent successful ack
+            'devices': {},          # instrument -> latest accepted record
+            'queue': [],            # [{'offset': o, 'event': reply}], head first
+            'audit': None,          # None or frozen [reply, ...] in offset order
+        }
+
+    def _load(self):
+        path = self.dir / STATE_FILE_NAME
+        if not path.exists():
+            return self._fresh_state()
+        with path.open('rb') as stream:
+            doc = json.loads(stream.read())
+        if type(doc) is not dict:
+            raise ValueError('corrupt state document')
+        fresh = self._fresh_state()
+        for key, default in fresh.items():
+            doc.setdefault(key, default)
+        if type(doc['devices']) is not dict or type(doc['queue']) is not list \
+                or type(doc['next_offset']) is not int \
+                or type(doc['last_acked']) is not int:
+            raise ValueError('corrupt state document')
+        if doc['audit'] is not None and type(doc['audit']) is not list:
+            raise ValueError('corrupt audit view')
+        return doc
+
+    def _persist_locked(self):
+        """Atomically replace state.json; caller holds ``self._lock``."""
+        payload = json.dumps(
+            self.state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        tmp_path = self.dir / STATE_TMP_NAME
+        with tmp_path.open('wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, self.dir / STATE_FILE_NAME)
+        directory_fd = os.open(self.dir, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    # ------------------------------------------------------------- submit
+
+    def submit(self, payload, rules):
+        """Adjudicate one submit; return the wire reply dict.
+
+        Business rejections raise :class:`ProtocolError` without touching
+        state.  The decision uses the rules snapshot passed by the session;
+        retries of the latest accepted id return the stored reply untouched.
+        """
+        instrument, number, station, value = validate_submit(payload)
+
+        with self._lock:
+            devices = self.state['devices']
+            device = devices.get(instrument)
+
+            if device is None:
+                if len(devices) >= MAX_DEVICES:
+                    raise ProtocolError('device_limit')
+                if number != 1:
+                    raise ProtocolError('gap')
+            else:
+                last_id = device['id']
+                if number == last_id:
+                    if device['station'] == station and device['value'] == value:
+                        # Cross-connection / post-restart retry of the latest
+                        # accepted number: the original answer is immutable.
+                        return copy.deepcopy(device['reply'])
+                    raise ProtocolError('conflict')
+                if number < last_id:
+                    raise ProtocolError('expired')
+                if number != last_id + 1:
+                    raise ProtocolError('gap')
+
+            # A new consecutive number is judged by the threshold active now.
+            if station not in rules.limits:
+                raise ProtocolError('unknown_station')
+
+            alert = value >= rules.limits[station]
+            if alert and len(self.state['queue']) >= QUEUE_CAPACITY:
+                # The number and the queue both stay where they were.
+                raise ProtocolError('full')
+
+            if alert:
+                self.state['next_offset'] += 1
+                offset = self.state['next_offset']
+            else:
+                offset = None
+
+            reply = {
+                'instrument': instrument,
+                'id': number,
+                'station': station,
+                'value': value,
+                'alert': alert,
+                'revision': rules.version,
+                'offset': offset,
+            }
+            devices[instrument] = {
+                'id': number,
+                'station': station,
+                'value': value,
+                'reply': reply,
+            }
+            if alert:
+                self.state['queue'].append({'offset': offset, 'event': reply})
+
+            self._persist_locked()
+            return copy.deepcopy(reply)
+
+    # ----------------------------------------------------------- duty desk
+
+    def next_event(self):
+        """Return the current queue head's original reply, or None."""
+        with self._lock:
+            queue = self.state['queue']
+            if not queue:
+                return None
+            return copy.deepcopy(queue[0]['event'])
+
+    def ack(self, number):
+        """Acknowledge the head identified by ``number``.
+
+        A repeat of the most recent successful ack is the lost-reply retry
+        and is answered identically even after the head has advanced or the
+        process restarted.  Every other number is ``out_of_order``.
+        """
+        if type(number) is not int:
+            raise ValueError('ack requires a positive integer')
+        if number <= 0:
+            raise ProtocolError('out_of_order')
+
+        with self._lock:
+            if number == self.state['last_acked']:
+                return number
+            queue = self.state['queue']
+            if queue and queue[0]['offset'] == number:
+                queue.pop(0)
+                self.state['last_acked'] = number
+                self._persist_locked()
+                return number
+            raise ProtocolError('out_of_order')
+
+    # ------------------------------------------------------------- review
+
+    def audit_open(self):
+        """Freeze the current pending alerts; a repeat returns the same view."""
+        with self._lock:
+            if self.state['audit'] is None:
+                self.state['audit'] = [
+                    copy.deepcopy(item['event']) for item in self.state['queue']]
+                self._persist_locked()
+
+    def audit_after(self, number):
+        """First frozen event with offset > number, or None at the end."""
+        if type(number) is not int or number < 0:
+            raise ValueError('audit_after requires a non-negative integer')
+        with self._lock:
+            view = self.state['audit']
+            if view is None:
+                raise ProtocolError('audit_closed')
+            for event in view:
+                if event['offset'] is not None and event['offset'] > number:
+                    return copy.deepcopy(event)
+            return None
+
+    def audit_close(self):
+        """End the review; closing an already closed review is retryable."""
+        with self._lock:
+            if self.state['audit'] is not None:
+                self.state['audit'] = None
+                self._persist_locked()
+
+
 class Attempt:
     """One accepted SIGHUP reload, owned by a single reader thread."""
 
@@ -78,10 +336,13 @@ class Gateway(ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, rules_path, port):
+    def __init__(self, rules_path, port, store=None):
         self.path = rules_path
         initial = load(rules_path)
 
+        # Persistent submit/alert/audit state; None keeps the legacy-only
+        # gateway exactly as it was before --state-dir was introduced.
+        self.store = store
         self._state_lock = Lock()
         self._active = initial
         # attempt 0 is the configuration loaded at startup.
@@ -314,11 +575,47 @@ class Session(StreamRequestHandler):
                     return
                 try:
                     reply = self.evaluate(json.loads(raw))
+                except ProtocolError as exc:
+                    reply = {'error': exc.code}
                 except (ValueError, RecursionError) as exc:
                     reply = {'error': str(exc)}
                 self.wfile.write(json.dumps(reply).encode() + b'\n')
             except OSError:
                 return
+
+    def evaluate_stateful(self, request, rules, store):
+        """Dispatch the ``--state-dir`` protocol.
+
+        Returns the ``_STATEFUL_UNHANDLED`` sentinel for requests that belong
+        to the legacy watch/sample/status/reload contract.
+        """
+        keys = request.keys()
+
+        if keys == {'submit'}:
+            return store.submit(request['submit'], rules)
+
+        if keys == {'next'}:
+            if request['next'] is not True:
+                raise ValueError('expected {"next": true}')
+            return {'event': store.next_event()}
+
+        if keys == {'ack'}:
+            return {'acked': store.ack(request['ack'])}
+
+        if keys == {'audit'}:
+            action = request['audit']
+            if action == 'open':
+                store.audit_open()
+                return {'audit': 'open'}
+            if action == 'close':
+                store.audit_close()
+                return {'audit': 'closed'}
+            raise ValueError('audit action must be "open" or "close"')
+
+        if keys == {'audit_after'}:
+            return {'event': store.audit_after(request['audit_after'])}
+
+        return _STATEFUL_UNHANDLED
 
     def evaluate(self, request):
         server = self.server
@@ -328,6 +625,12 @@ class Session(StreamRequestHandler):
 
         if type(request) is not dict:
             raise ValueError('expected an object')
+
+        store = getattr(server, 'store', None)
+        if store is not None:
+            stateful_reply = self.evaluate_stateful(request, rules, store)
+            if stateful_reply is not _STATEFUL_UNHANDLED:
+                return stateful_reply
 
         if request.keys() == {'status'} and request['status'] is True:
             revision, reload = server.status_field()
@@ -368,9 +671,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('rules', type=Path)
     parser.add_argument('--port', type=int, default=0)
+    parser.add_argument('--state-dir', type=Path, default=None,
+                        help='enable persistent retryable submit and alert '
+                             'delivery in DIR (reusable across restarts)')
     args = parser.parse_args()
 
-    with Gateway(args.rules, args.port) as server:
+    store = StateStore(args.state_dir) if args.state_dir is not None else None
+    with Gateway(args.rules, args.port, store=store) as server:
         signal.signal(signal.SIGHUP, server.handle_sighup)
         print(server.server_address[1], flush=True)
         server.serve_forever()
