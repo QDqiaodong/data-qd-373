@@ -71,7 +71,12 @@ STATE_FILE_NAME = 'state.json'
 STATE_TMP_NAME = 'state.tmp'
 ROUTE_FILE_NAME = 'route.json'
 ROUTE_TMP_NAME = 'route.tmp'
+# Per-station case staging file: a desk ack's first durable write lands here
+# (fsync, no rename) outside the business lock, then the commit is rechecked
+# and published through the ordinary atomic state.json replace.
+DESK_ACK_TMP_PREFIX = 'ack-'
 MAX_DEVICES = 16
+MAX_DESKS = 16
 QUEUE_CAPACITY = 64
 MAX_ID = (1 << 63) - 1
 SIZE_LIMIT = 512 * 1024
@@ -85,6 +90,12 @@ ROUTE_SIZE_LIMIT = 8 * 1024
 # removed; a ``fail`` marker makes that first write fail explicitly so the
 # recoverable relocate_failed path is reachable.  Production never sets it.
 STANDBY_HOOK_VAR = 'THRESHOLDS_STANDBY_HOOK'
+
+# Test-only gate on a desk's first in-process case-closing write.  When the
+# environment variable names a directory, ``hold-<station>`` parks that
+# station's first ``ack_at`` staging write and ``fail-<station>`` makes it
+# fail explicitly, exercising the ack_pending/ack_retry paths deterministically.
+DESK_HOOK_VAR = 'THRESHOLDS_DESK_HOOK'
 
 # Backfill wire limits: one zlib stream of at most this many compressed bytes,
 # expanding to 1..MAX_BACKFILL_SAMPLES big-endian signed 32-bit integers.
@@ -142,6 +153,10 @@ class StorageRecoveryError(Exception):
 
 class StandbyWriteError(Exception):
     """An explicit failure of the standby disk before it earns write rights."""
+
+
+class AckPersistError(Exception):
+    """An explicit failure of a desk's first case-closing durable write."""
 
 
 def validate_submit(payload):
@@ -300,7 +315,8 @@ class StateStore:
     copy whose first standby write never blocks a business request.
     """
 
-    def __init__(self, primary_dir, standby_dir=None, route_dir=None):
+    def __init__(self, primary_dir, standby_dir=None, route_dir=None,
+                 desks=None):
         self.primary_dir = Path(primary_dir)
         # ``dir`` keeps naming the disk that originally owned the service;
         # ``active_dir`` names the one currently eligible to take business.
@@ -308,6 +324,10 @@ class StateStore:
         self.standby_dir = Path(standby_dir) if standby_dir is not None else None
         self.route_dir = Path(route_dir) if route_dir is not None else None
         self._relocation_enabled = self.standby_dir is not None
+        # The desk roster requested on this command line.  A directory that
+        # already carries state owns its own roster, which is reused on every
+        # restart; the command line only seeds a brand-new directory.
+        self._requested_desks = list(desks or ())
         # One gateway process owns this directory group by contract; the
         # threading lock serializes its connections and the atomic document
         # replace makes restart recovery safe.
@@ -320,6 +340,14 @@ class StateStore:
         self._relocate_lock = Lock()
         self._moving = False
         self._active_role = 'primary'
+        # Desk cases whose ack_at has started its first durable write but has
+        # not settled yet: station -> offset.  The event stays in the shared
+        # queue (and therefore keeps occupying one of the 64 global slots) and
+        # every read or repeated confirm against that station answers
+        # ack_pending until the case settles.  This state is intentionally
+        # in-memory only: a forced kill simply leaves the alert unconfirmed
+        # and the identical request retries cleanly after restart.
+        self._ack_pending = {}
         # The eligible disk starts as the primary; recovery may repoint both
         # of these at the standby before the first request is served.
         self.active_dir = self.primary_dir
@@ -338,7 +366,8 @@ class StateStore:
         if not self._relocation_enabled:
             self.primary_dir.mkdir(parents=True, exist_ok=True)
             self._remove_state_tmp(self.primary_dir)
-            return self._load(self.primary_dir)
+            self._remove_desk_tmp(self.primary_dir)
+            return self._finalize_roster(self._load(self.primary_dir))
 
         # Existing entries must be directories before anything is created.
         for directory in (self.primary_dir, self.standby_dir, self.route_dir):
@@ -366,10 +395,11 @@ class StateStore:
             if not standby_doc.exists():
                 raise StorageRecoveryError('standby storage is unavailable')
             self._remove_state_tmp(self.standby_dir)
+            self._remove_desk_tmp(self.standby_dir)
             state = self._load(self.standby_dir)
             self.active_dir = self.standby_dir
             self._active_role = 'standby'
-            return state
+            return self._finalize_roster(state)
 
         # Route still names the primary (or this is the first enable).
         if not self.primary_dir.exists():
@@ -378,6 +408,7 @@ class StateStore:
         self.standby_dir.mkdir(parents=True, exist_ok=True)
         self.primary_dir.mkdir(parents=True, exist_ok=True)
         self._remove_state_tmp(self.primary_dir)
+        self._remove_desk_tmp(self.primary_dir)
         state = self._load(self.primary_dir)
         # A previous process may have been killed while moving.  The route
         # is the authority and it still names the primary, so anything on
@@ -387,6 +418,7 @@ class StateStore:
         # before the route flip therefore resumes the one complete primary
         # result without operator intervention.
         self._remove_state_tmp(self.standby_dir)
+        self._remove_desk_tmp(self.standby_dir)
         standby_doc = self.standby_dir / STATE_FILE_NAME
         if standby_doc.exists():
             standby_doc.unlink()
@@ -396,7 +428,27 @@ class StateStore:
             # recoverable move artifact.
             raise StorageRecoveryError('standby state directory must be empty')
         self.active_dir = self.primary_dir
+        return self._finalize_roster(state)
+
+    def _finalize_roster(self, state):
+        """Reuse the persisted desk roster or seed a brand-new directory.
+
+        A directory that has already registered desks owns that roster for
+        every later restart, so the command-line ``--desk-station`` list only
+        seeds the very first state document.  Seeding is itself a normal
+        durable transition and therefore survives an immediate forced kill.
+        """
+        roster = state.get('desks')
+        if not roster and self._requested_desks:
+            state['desks'] = list(self._requested_desks)
+            self._persist_locked_state(state)
+        else:
+            state['desks'] = list(roster or ())
         return state
+
+    def _persist_locked_state(self, state):
+        """Atomic replace for an explicit state document (startup seeding)."""
+        self._write_state_doc(self.active_dir, state)
 
     def _check_directory_separation(self):
         """The three directories must be distinct and not nested."""
@@ -418,6 +470,21 @@ class StateStore:
             (directory / STATE_TMP_NAME).unlink()
         except FileNotFoundError:
             pass
+
+    @staticmethod
+    def _remove_desk_tmp(directory):
+        # A desk ack staged on its own connection is only ever a partial,
+        # uncommitted document: on recovery every case it represented is
+        # still unconfirmed, so every staging file is discarded.
+        try:
+            entries = directory.glob(f'{DESK_ACK_TMP_PREFIX}*')
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                entry.unlink()
+            except FileNotFoundError:
+                pass
 
     def _read_route(self, route_path):
         try:
@@ -468,6 +535,11 @@ class StateStore:
             'devices': {},          # instrument -> latest accepted record
             'queue': [],            # [{'offset': o, 'event': reply}], head first
             'audit': None,          # None or frozen [reply, ...] in offset order
+            'desks': [],            # registered duty-desk station names
+            # station -> offset of its most recent successful confirm, driven
+            # by either ack_at (this station's desk) or a global ack of one of
+            # its alerts; survives restarts for idempotent ack_at retries.
+            'last_ack_at': {},
         }
 
     def _load(self, directory):
@@ -487,6 +559,15 @@ class StateStore:
             raise ValueError('corrupt state document')
         if doc['audit'] is not None and type(doc['audit']) is not list:
             raise ValueError('corrupt audit view')
+        if type(doc['desks']) is not list or any(
+                type(name) is not str or not NAME.fullmatch(name)
+                for name in doc['desks']):
+            raise ValueError('corrupt desk roster')
+        if type(doc['last_ack_at']) is not dict or any(
+                type(name) is not str or not NAME.fullmatch(name)
+                or type(number) is not int
+                for name, number in doc['last_ack_at'].items()):
+            raise ValueError('corrupt desk retry record')
         return doc
 
     def _persist_locked(self):
@@ -496,15 +577,19 @@ class StateStore:
         active disk exactly once, including a transition committed while a
         relocation is copying an earlier snapshot.
         """
+        self._write_state_doc(self.active_dir, self.state)
+
+    def _write_state_doc(self, directory, state):
+        """Atomically replace ``directory/state.json`` with ``state``."""
         payload = json.dumps(
-            self.state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-        tmp_path = self.active_dir / STATE_TMP_NAME
+            state, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        tmp_path = directory / STATE_TMP_NAME
         with tmp_path.open('wb') as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_path, self.active_dir / STATE_FILE_NAME)
-        directory_fd = os.open(self.active_dir, os.O_RDONLY)
+        os.replace(tmp_path, directory / STATE_FILE_NAME)
+        directory_fd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(directory_fd)
         finally:
@@ -703,20 +788,71 @@ class StateStore:
 
     # ----------------------------------------------------------- duty desk
 
+    def _require_desk(self, station):
+        """Validate a desk station name and its registration."""
+        if type(station) is not str or not NAME.fullmatch(station):
+            raise ProtocolError('invalid_desk_request')
+        if station not in self.state['desks']:
+            raise ProtocolError('unknown_desk')
+
+    @staticmethod
+    def _station_head(queue, station):
+        """Smallest unconfirmed offset belonging to ``station``, or None."""
+        for item in queue:
+            if item['event']['station'] == station:
+                return item
+        return None
+
+    def _pending_head_offset(self):
+        """Offset of the global head while any desk case is pending, or None.
+
+        A pending alert stays in the shared queue; only when it reaches the
+        global head does it also block the global ``next``/``ack`` entries.
+        """
+        if not self._ack_pending:
+            return None
+        queue = self.state['queue']
+        if queue and queue[0]['offset'] in self._ack_pending.values():
+            return queue[0]['offset']
+        return None
+
     def next_event(self):
-        """Return the current queue head's original reply, or None."""
+        """Return the current global queue head's original reply, or None.
+
+        If that head is a desk case mid-write (``ack_pending`` at its own
+        station), the global entry surfaces the same ``ack_pending`` error.
+        """
         with self._lock:
+            if self._pending_head_offset() is not None:
+                raise ProtocolError('ack_pending')
             queue = self.state['queue']
             if not queue:
                 return None
             return copy.deepcopy(queue[0]['event'])
 
-    def ack(self, number):
-        """Acknowledge the head identified by ``number``.
+    def next_at(self, station):
+        """Return this station's smallest unconfirmed alert, or None.
 
-        A repeat of the most recent successful ack is the lost-reply retry
-        and is answered identically even after the head has advanced or the
-        process restarted.  Every other number is ``out_of_order``.
+        While one of the station's own case writes is unsettled the read is
+        answered ``ack_pending``; alerts queued before the station left the
+        threshold rules remain readable until confirmed.
+        """
+        with self._lock:
+            self._require_desk(station)
+            if station in self._ack_pending:
+                raise ProtocolError('ack_pending')
+            head = self._station_head(self.state['queue'], station)
+            return None if head is None else copy.deepcopy(head['event'])
+
+    def ack(self, number):
+        """Acknowledge the global head identified by ``number``.
+
+        A repeat of the most recent successful global ack is the lost-reply
+        retry and is answered identically even after the head has advanced or
+        the process restarted; the retry record only advances for confirms
+        completed through this global entry.  Every other number is
+        ``out_of_order``.  A head whose own desk case is mid-write answers
+        ``ack_pending``.
         """
         if type(number) is not int:
             raise ValueError('ack requires a positive integer')
@@ -728,11 +864,158 @@ class StateStore:
                 return number
             queue = self.state['queue']
             if queue and queue[0]['offset'] == number:
-                queue.pop(0)
+                if number in self._ack_pending.values():
+                    raise ProtocolError('ack_pending')
+                head = queue.pop(0)
                 self.state['last_acked'] = number
+                # A global confirm also settles the per-station retry record
+                # so the desk's identical request replays this receipt.
+                station = head['event']['station']
+                if station in self.state['desks']:
+                    self.state['last_ack_at'][station] = number
                 self._persist_locked()
                 return number
             raise ProtocolError('out_of_order')
+
+    def ack_at(self, station, number):
+        """Confirm this station's queue head from its own duty desk.
+
+        The two entries consume the same shared queue, so every successful
+        confirm removes the alert both globally and from the station view.
+        A retry of the station's most recent successful confirm (including one
+        completed through the global ``ack`` entry) returns the original
+        receipt; every other non-head number is ``out_of_order``.
+
+        The case's first durable write runs on a per-station staging file
+        without holding the business lock, so another station can settle its
+        own cases and the instruments can refill freed slots while this write
+        is in flight.  During that window the station's reads and repeated
+        confirms answer ``ack_pending`` and the alert keeps its global slot.
+        An explicit write failure that committed nothing answers
+        ``ack_retry`` and leaves the alert claimable and re-confirmable.
+        """
+        if type(number) is not int or isinstance(number, bool):
+            raise ProtocolError('invalid_desk_request')
+        with self._lock:
+            self._require_desk(station)
+            # A settled confirm always wins over any later in-flight check.
+            if number == self.state['last_ack_at'].get(station):
+                return number
+            if station in self._ack_pending:
+                raise ProtocolError('ack_pending')
+            if number <= 0:
+                raise ProtocolError('invalid_desk_request')
+            if self._moving:
+                raise ProtocolError('relocate_busy')
+            head = self._station_head(self.state['queue'], station)
+            if head is None or head['offset'] != number:
+                raise ProtocolError('out_of_order')
+            offset = head['offset']
+            snapshot = copy.deepcopy(self.state)
+            # Mark the case in flight and keep its alert in the shared queue.
+            self._ack_pending[station] = offset
+
+        # First durable write, deliberately outside the business lock: only
+        # this station's desk is parked; every other station and the global
+        # queue keep serving.  The staging file is never renamed, so a forced
+        # kill leaves only the untouched committed state.json behind.
+        try:
+            self._persist_ack_staging(station, snapshot)
+        except (AckPersistError, OSError) as exc:
+            with self._lock:
+                # Only clear the marker if this request still owns it.
+                if self._ack_pending.get(station) == offset:
+                    del self._ack_pending[station]
+            self._discard_ack_staging(station)
+            raise ProtocolError('ack_retry') from exc
+
+        try:
+            with self._lock:
+                # Re-check under the lock: only this station's own settled
+                # retry could have changed the picture, and it was handled up
+                # front.  Defensively treat a vanished alert as a settled case.
+                if number == self.state['last_ack_at'].get(station):
+                    self._ack_pending.pop(station, None)
+                    return number
+                queue = self.state['queue']
+                current = self._station_head(queue, station)
+                if current is None or current['offset'] != offset:
+                    self._ack_pending.pop(station, None)
+                    raise ProtocolError('out_of_order')
+                queue.pop(queue.index(current))
+                self.state['last_ack_at'][station] = offset
+                # The atomic replace either lands or raises; a raise means the
+                # committed document was never superseded, so nothing took
+                # effect and the identical request can be retried.
+                self._persist_locked()
+                self._ack_pending.pop(station, None)
+        except OSError as exc:
+            with self._lock:
+                if self._ack_pending.get(station) == offset:
+                    del self._ack_pending[station]
+            raise ProtocolError('ack_retry') from exc
+        finally:
+            self._discard_ack_staging(station)
+        return offset
+
+    def _ack_staging_path(self, station):
+        return self.active_dir / f'{DESK_ACK_TMP_PREFIX}{station}.tmp'
+
+    def _discard_ack_staging(self, station):
+        try:
+            self._ack_staging_path(station).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _persist_ack_staging(self, station, document):
+        """First durable case-closing write on a per-station staging file."""
+        # The test gate is consulted on every staging write while a marker is
+        # installed, so a hold/fail introduced after earlier writes is still
+        # honored; with no marker the write proceeds at once.
+        self._desk_first_write_gate(station)
+        payload = json.dumps(
+            document, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        staging = self._ack_staging_path(station)
+        with staging.open('wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    @staticmethod
+    def _desk_first_write_gate(station):
+        """Test-only gate around a station's case-closing write.
+
+        A ``hold-<station>`` marker parks the write until removed; a
+        ``fail-<station>`` marker makes it fail explicitly.  With no hook
+        directory or no marker the call returns immediately, so production and
+        ungated test traffic never pay any cost beyond an env lookup.
+        """
+        hook = os.environ.get(DESK_HOOK_VAR)
+        if not hook:
+            return
+        hook_dir = Path(hook)
+        hold = hook_dir / f'hold-{station}'
+        fail = hook_dir / f'fail-{station}'
+        try:
+            if fail.exists():
+                raise AckPersistError('desk write failed on demand')
+            if not hold.exists():
+                return
+            end = time.monotonic() + 30
+            while hold.exists():
+                if fail.exists():
+                    raise AckPersistError('desk write failed on demand')
+                time.sleep(0.005)
+                if time.monotonic() >= end:
+                    raise AckPersistError('desk write gate timed out')
+            if fail.exists():
+                raise AckPersistError('desk write failed on demand')
+        except OSError as exc:
+            if isinstance(exc, AckPersistError):
+                raise
+            raise AckPersistError(str(exc)) from exc
 
     # ------------------------------------------------------------- review
 
@@ -788,6 +1071,10 @@ class StateStore:
             # returns the original success receipt.
             if self._active_role == 'standby':
                 return {'active': 'standby'}
+            # A desk case sitting in its first durable write must settle on
+            # the current disk before the eligible disk can change.
+            if self._ack_pending:
+                return {'error': 'relocate_busy'}
 
         # Non-blocking claim of the single relocation slot.  Acquiring it
         # proves no move is active: a completed move never holds this lock,
@@ -1285,6 +1572,28 @@ class Session(StreamRequestHandler):
         except OSError:
             pass
 
+    @staticmethod
+    def _desk_station(payload):
+        """Validate the ``{"next_at": STATION}`` inner value's shape."""
+        if type(payload) is not str or not NAME.fullmatch(payload):
+            raise ProtocolError('invalid_desk_request')
+        return payload
+
+    @staticmethod
+    def _desk_ack(payload):
+        """Validate the ``{"ack_at": {"station", "offset"}}`` inner object."""
+        if type(payload) is not dict or set(payload) != {'station', 'offset'}:
+            raise ProtocolError('invalid_desk_request')
+        station = payload['station']
+        number = payload['offset']
+        if type(station) is not str or not NAME.fullmatch(station):
+            raise ProtocolError('invalid_desk_request')
+        # Booleans are ints in Python; they never qualify as offsets.
+        if type(number) is not int or isinstance(number, bool) \
+                or not 1 <= number <= MAX_ID:
+            raise ProtocolError('invalid_desk_request')
+        return station, number
+
     def evaluate_stateful(self, request, rules, store):
         """Dispatch the ``--state-dir`` protocol.
 
@@ -1303,6 +1612,14 @@ class Session(StreamRequestHandler):
 
         if keys == {'ack'}:
             return {'acked': store.ack(request['ack'])}
+
+        if keys == {'next_at'}:
+            return {'event': store.next_at(
+                self._desk_station(request['next_at']))}
+
+        if keys == {'ack_at'}:
+            station, number = self._desk_ack(request['ack_at'])
+            return {'acked': store.ack_at(station, number)}
 
         if keys == {'audit'}:
             action = request['audit']
@@ -1392,6 +1709,12 @@ def main():
     parser.add_argument('--state-route-dir', type=Path, default=None,
                         help='small control directory identifying the disk '
                              'currently eligible to carry business state')
+    parser.add_argument('--desk-station', action='append', default=[],
+                        metavar='STATION',
+                        help='register an independent per-station duty desk '
+                             '(repeatable, at most 16 distinct stations); only '
+                             'seeds a brand-new --state-dir and is reused from '
+                             'the persisted roster on later restarts')
     args = parser.parse_args()
 
     standby, route = args.standby_state_dir, args.state_route_dir
@@ -1401,11 +1724,20 @@ def main():
     if standby is not None and args.state_dir is None:
         parser.error('--standby-state-dir and --state-route-dir require '
                      '--state-dir')
+    if args.desk_station and args.state_dir is None:
+        parser.error('--desk-station requires --state-dir')
+    if any(not NAME.fullmatch(name) for name in args.desk_station):
+        parser.error('desk stations must match [a-z0-9_-]{1,32}')
+    if len(set(args.desk_station)) != len(args.desk_station):
+        parser.error('desk stations must be distinct')
+    if len(args.desk_station) > MAX_DESKS:
+        parser.error(f'at most {MAX_DESKS} desk stations may be registered')
 
     try:
         store = StateStore(args.state_dir, standby_dir=standby,
-                           route_dir=route) if args.state_dir is not None \
-            else None
+                           route_dir=route,
+                           desks=args.desk_station) \
+            if args.state_dir is not None else None
     except (StorageRecoveryError, ValueError) as exc:
         print(f'gateway refused to start: {exc}', file=sys.stderr)
         raise SystemExit(2)
