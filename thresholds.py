@@ -22,6 +22,18 @@ that state lives in one atomically replaced document inside DIR, so a forced
 termination leaves only complete state and every interrupted request can be
 retried with its original payload.  The legacy ``watch``/``sample`` path is
 unchanged and legacy ``sample`` never enters the alert queue.
+
+A backfill is a dedicated bulk delivery for the records an instrument kept
+while offline.  The connection opens with a ``{"backfill": ...}`` header line;
+the gateway answers ``{"backfill": "ready"}`` and the instrument then sends a
+single zlib stream of big-endian signed 32-bit samples, halves its write side
+on completion and keeps reading for the final reply.  The whole batch is
+validated structurally before any state is touched, so every rejection is
+all-or-nothing: no sample, id or device registration survives it.  At most one
+backfill is accepted at a time; a second request is answered
+``backfill_busy`` while the first is still in flight.  The compressed stream
+is spooled outside DIR in a bounded file, which keeps the RSS growth small and
+keeps the DIR 512 KiB budget entirely for the persistent document.
 """
 import argparse
 import copy
@@ -32,6 +44,9 @@ from pathlib import Path
 import re
 import select
 import signal
+import struct
+import tempfile
+import zlib
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 from threading import BoundedSemaphore, Event, Lock, Thread
 from types import MappingProxyType
@@ -47,6 +62,13 @@ MAX_DEVICES = 16
 QUEUE_CAPACITY = 64
 MAX_ID = (1 << 63) - 1
 SIZE_LIMIT = 512 * 1024
+
+# Backfill wire limits: one zlib stream of at most this many compressed bytes,
+# expanding to 1..MAX_BACKFILL_SAMPLES big-endian signed 32-bit integers.
+MAX_BACKFILL_BYTES = 8_100_000
+MAX_BACKFILL_SAMPLES = 2_000_000
+BACKFILL_READ_CHUNK = 65536
+BACKFILL_DECOMPRESS_LIMIT = MAX_BACKFILL_SAMPLES * 4
 
 _STATEFUL_UNHANDLED = object()
 
@@ -112,6 +134,119 @@ def validate_submit(payload):
     return instrument, number, station, value
 
 
+class InvalidBackfill(Exception):
+    """Any structural failure of a backfill; the wire code is fixed."""
+
+
+def validate_backfill_header(payload):
+    """Validate the ``{"backfill": {...}}`` opening line."""
+    if type(payload) is not dict or set(payload) != {'backfill'}:
+        raise InvalidBackfill()
+    header = payload['backfill']
+    if type(header) is not dict or set(header) != {
+            'instrument', 'station', 'first'}:
+        raise InvalidBackfill()
+    instrument = header['instrument']
+    station = header['station']
+    first = header['first']
+    if type(instrument) is not str or not NAME.fullmatch(instrument):
+        raise InvalidBackfill()
+    if type(station) is not str or not NAME.fullmatch(station):
+        raise InvalidBackfill()
+    if type(first) is not int or not 1 <= first <= MAX_ID:
+        raise InvalidBackfill()
+    return instrument, station, first
+
+
+def _decompress_pieces(decompressor, raw):
+    """Yield bounded output pieces for one compressed input chunk."""
+    view = memoryview(raw)
+    while view:
+        try:
+            piece = decompressor.decompress(view, BACKFILL_READ_CHUNK)
+        except zlib.error as exc:
+            raise InvalidBackfill() from exc
+        if piece:
+            yield piece
+        tail = decompressor.unconsumed_tail
+        if not tail:
+            return
+        view = view[len(view) - len(tail):]
+
+
+def iter_backfill_samples(spool):
+    """Stream the signed big-endian 32-bit samples out of a spooled zlib file.
+
+    Every structural rule is enforced here so both the validation pass and the
+    adjudication pass see exactly the same framing: one complete zlib stream
+    with no trailing or concatenated data, a whole number of in-range samples,
+    and between one and the sample cap.  Memory stays at a few chunks no matter
+    how large the accepted stream is.
+    """
+    spool.seek(0)
+    decompressor = zlib.decompressobj()
+    pending = b''
+    produced = 0
+    count = 0
+
+    while True:
+        raw = spool.read(BACKFILL_READ_CHUNK)
+        if not raw:
+            break
+        for piece in _decompress_pieces(decompressor, raw):
+            produced += len(piece)
+            if produced > BACKFILL_DECOMPRESS_LIMIT:
+                raise InvalidBackfill()
+            pending += piece
+            whole = len(pending) - (len(pending) % 4)
+            for index in range(0, whole, 4):
+                number = struct.unpack('>i', pending[index:index + 4])[0]
+                if abs(number) > 1_000_000:
+                    raise InvalidBackfill()
+                count += 1
+                if count > MAX_BACKFILL_SAMPLES:
+                    raise InvalidBackfill()
+                yield number
+            pending = pending[whole:]
+
+    try:
+        tail = decompressor.flush()
+    except zlib.error as exc:
+        raise InvalidBackfill() from exc
+    if produced + len(tail) > BACKFILL_DECOMPRESS_LIMIT:
+        raise InvalidBackfill()
+    pending += tail
+    # Truncated deflate data or bad checksum leaves the stream unclosed; a
+    # leftover partial word is an incomplete sample; unused_data means a
+    # trailing byte or a second concatenated stream.
+    if not decompressor.eof or pending or decompressor.unused_data:
+        raise InvalidBackfill()
+    if not 1 <= count <= MAX_BACKFILL_SAMPLES:
+        raise InvalidBackfill()
+
+
+def receive_backfill_stream(conn, spool):
+    """Read one backfill stream until the client half-closes its write side.
+
+    Compressed bytes are spooled to ``spool`` instead of accumulating in the
+    process heap, then structurally validated in one bounded streaming pass.
+    Returns the accepted sample count.
+    """
+    total = 0
+    while True:
+        chunk = conn.recv(BACKFILL_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_BACKFILL_BYTES:
+            raise InvalidBackfill()
+        spool.write(chunk)
+    if total == 0:
+        raise InvalidBackfill()
+    spool.flush()
+    return sum(1 for _ in iter_backfill_samples(spool))
+
+
 class StateStore:
     """Persistent state for the retryable submit/alert/audit protocol.
 
@@ -135,12 +270,23 @@ class StateStore:
         # serializes its connections and the atomic document replace makes
         # restart recovery safe.
         self._lock = Lock()
+        # Only one backfill may be in flight at a time, including while an
+        # instrument is still streaming (before its write side reaches EOF).
+        self._backfill_lock = Lock()
         # A process killed mid-write may have left the fixed temp file.
         try:
             (self.dir / STATE_TMP_NAME).unlink()
         except FileNotFoundError:
             pass
         self.state = self._load()
+
+    def begin_backfill(self):
+        """Take the single backfill slot; False means another is in flight."""
+        return self._backfill_lock.acquire(blocking=False)
+
+    def end_backfill(self):
+        """Release the backfill slot taken by :meth:`begin_backfill`."""
+        self._backfill_lock.release()
 
     def _fresh_state(self):
         return {
@@ -254,6 +400,128 @@ class StateStore:
 
             self._persist_locked()
             return copy.deepcopy(reply)
+
+    # ------------------------------------------------------------- backfill
+
+    def backfill_precheck(self, instrument, first, station, rules):
+        """Reject a structurally valid batch without mutating anything.
+
+        Mirrors the submit ordering: the starting number must continue the
+        device's latest accepted id (``backfill_stale``), the station must be
+        known under the revision captured at commit time (``unknown_station``),
+        and registering a new device must stay within the 16-device cap
+        (``device_limit``).  It also reserves nothing: the queue capacity is
+        re-checked at commit time, once the batch's alert count is known.
+        """
+        with self._lock:
+            devices = self.state['devices']
+            device = devices.get(instrument)
+            expected = 1 if device is None else device['id'] + 1
+            if first != expected:
+                raise ProtocolError('backfill_stale')
+            if station not in rules.limits:
+                raise ProtocolError('unknown_station')
+            if device is None and len(devices) >= MAX_DEVICES:
+                raise ProtocolError('device_limit')
+
+    def inspect_backfill(self, spool, limit):
+        """Stream the spool once to count alerts and remember the last sample.
+
+        A deliverable batch can enqueue no more than the queue capacity, so a
+        count alone decides ``full`` and the heavy alert records never need to
+        accumulate; this keeps the two-million-sample path flat in memory.
+        """
+        alert_count = 0
+        last_value = None
+        for value in iter_backfill_samples(spool):
+            last_value = value
+            if value >= limit:
+                alert_count += 1
+        return alert_count, last_value
+
+    def commit_backfill(self, instrument, first, station, spool, count,
+                        alert_count, last_value, rules):
+        """Adjudicate a validated batch and commit it as one transition.
+
+        The threshold revision is the one passed in, captured by the session
+        after the stream EOF.  Every alert is rebuilt in sample order on a
+        second bounded streaming pass and given a dense queue offset exactly
+        as individual submits would; if the batch needs more free slots than
+        the queue has, ``full`` is raised before any id, offset or device
+        record moves.
+        """
+        with self._lock:
+            # Re-verify under the commit lock: another connection could have
+            # advanced the device, changed the queue depth or filled devices
+            # while the adjudication passes were running.
+            devices = self.state['devices']
+            device = devices.get(instrument)
+            expected = 1 if device is None else device['id'] + 1
+            if first != expected:
+                raise ProtocolError('backfill_stale')
+            if station not in rules.limits:
+                raise ProtocolError('unknown_station')
+            if device is None and len(devices) >= MAX_DEVICES:
+                raise ProtocolError('device_limit')
+            if alert_count > QUEUE_CAPACITY - len(self.state['queue']):
+                raise ProtocolError('full')
+
+            queue = self.state['queue']
+            next_offset = self.state['next_offset']
+            last_offset = None
+            last_position = count - 1
+            # The capacity check above bounds this list to the free queue
+            # slots, so building it first keeps the durable state untouched
+            # until the whole batch is rebuilt and the counts agree.
+            new_events = []
+            for position, value in enumerate(iter_backfill_samples(spool)):
+                if value < rules.limits[station]:
+                    continue
+                number = first + position
+                next_offset += 1
+                reply = {
+                    'instrument': instrument,
+                    'id': number,
+                    'station': station,
+                    'value': value,
+                    'alert': True,
+                    'revision': rules.version,
+                    'offset': next_offset,
+                }
+                new_events.append({'offset': next_offset, 'event': reply})
+                # The device record stores the last sample's own judgment.
+                if position == last_position:
+                    last_offset = next_offset
+            if len(new_events) != alert_count:
+                # The spool is immutable between the two passes, so this is a
+                # genuine internal fault rather than a wire-level rejection.
+                raise RuntimeError('backfill alert count mismatch')
+            queue.extend(new_events)
+            self.state['next_offset'] = next_offset
+
+            last_id = first + count - 1
+            devices[instrument] = {
+                'id': last_id,
+                'station': station,
+                'value': last_value,
+                'reply': {
+                    'instrument': instrument,
+                    'id': last_id,
+                    'station': station,
+                    'value': last_value,
+                    'alert': last_value >= rules.limits[station],
+                    'revision': rules.version,
+                    'offset': last_offset,
+                },
+            }
+            self._persist_locked()
+
+        return {
+            'backfilled': count,
+            'last': last_id,
+            'alerts': alert_count,
+            'revision': rules.version,
+        }
 
     # ----------------------------------------------------------- duty desk
 
@@ -571,7 +839,15 @@ class Session(StreamRequestHandler):
         while True:
             try:
                 raw = self.rfile.readline(MAX_LINE + 1)
-                if not raw or len(raw) > MAX_LINE or not raw.endswith(b'\n'):
+                if not raw:
+                    return
+                # A backfill owns its connection: once the opening line claims
+                # the bulk protocol no newline JSON request follows it.
+                store = getattr(self.server, 'store', None)
+                if store is not None and self._is_backfill_line(raw):
+                    self.serve_backfill(raw, store)
+                    return
+                if len(raw) > MAX_LINE or not raw.endswith(b'\n'):
                     return
                 try:
                     reply = self.evaluate(json.loads(raw))
@@ -582,6 +858,81 @@ class Session(StreamRequestHandler):
                 self.wfile.write(json.dumps(reply).encode() + b'\n')
             except OSError:
                 return
+
+    @staticmethod
+    def _is_backfill_line(raw):
+        """Recognize a backfill opening line without fully trusting its shape."""
+        if len(raw) > MAX_LINE or not raw.endswith(b'\n'):
+            # A line that claims backfill but is malformed/oversized must still
+            # be rejected as a backfill rather than dropped by the legacy path.
+            return b'"backfill"' in raw[:MAX_LINE + 1]
+        try:
+            request = json.loads(raw)
+        except ValueError:
+            return False
+        return type(request) is dict and 'backfill' in request
+
+    def _send_reply(self, reply):
+        self.wfile.write(json.dumps(reply).encode() + b'\n')
+        self.wfile.flush()
+
+    def serve_backfill(self, raw, store):
+        """Run one bulk backfill on this dedicated connection.
+
+        The sequence is: validate the header, take the single backfill slot
+        (``backfill_busy`` otherwise), answer ``ready``, spool and validate the
+        compressed stream up to the write-side EOF, and only then adjudicate
+        against the revision effective at EOF and commit atomically.  Every
+        rejection leaves the durable state untouched.
+        """
+        try:
+            try:
+                request = json.loads(raw)
+            except ValueError as exc:
+                raise InvalidBackfill() from exc
+            instrument, station, first = validate_backfill_header(request)
+
+            if not store.begin_backfill():
+                self._send_reply({'error': 'backfill_busy'})
+                return
+            try:
+                self._send_reply({'backfill': 'ready'})
+                spool = tempfile.SpooledTemporaryFile(max_size=65536)
+                try:
+                    count = receive_backfill_stream(self.connection, spool)
+                    # Numbering stays inside the original submit id range;
+                    # this is a structural (invalid_backfill) failure checked
+                    # before any business-rule validation.
+                    if first > MAX_ID - count + 1:
+                        raise InvalidBackfill()
+                    # The revision is deliberately captured after the stream
+                    # EOF: the batch is judged by the rules then in force.
+                    rules = self.server.current_rules()
+                    store.backfill_precheck(instrument, first, station, rules)
+                    alert_count, last_value = store.inspect_backfill(
+                        spool, rules.limits[station])
+                    result = store.commit_backfill(
+                        instrument, first, station, spool, count,
+                        alert_count, last_value, rules)
+                finally:
+                    spool.close()
+                self._send_reply(result)
+            finally:
+                store.end_backfill()
+        except InvalidBackfill:
+            self._safe_reply({'error': 'invalid_backfill'})
+        except ProtocolError as exc:
+            self._safe_reply({'error': exc.code})
+        except OSError:
+            # The instrument vanished mid-transfer; nothing was committed
+            # unless a reply had already been produced.
+            pass
+
+    def _safe_reply(self, reply):
+        try:
+            self._send_reply(reply)
+        except OSError:
+            pass
 
     def evaluate_stateful(self, request, rules, store):
         """Dispatch the ``--state-dir`` protocol.
