@@ -43,6 +43,18 @@ flips a tiny routing document in the control directory so the standby becomes
 the single eligible storage.  A forced kill at any phase resumes exactly one
 complete result; after the flip a missing standby refuses startup even when
 the old disk still looks usable.
+
+With ``--wave-dir`` plus ``--wave-instrument`` and ``--wave-station`` the
+gateway additionally keeps a bounded ring of the enabled instrument's raw
+accepted sample values at the enabled station, in a directory disjoint from
+the business and control disks.  A dedicated ``{"wave": ...}`` connection
+freezes and downloads a window ending at a pending alert's sample id; the
+frozen evidence is pinned against roll-over and confirmation, only one
+download is in flight at a time and a paused reader holds the slot through
+real socket back-pressure.  An ordinary ``{"remote_ack": n}`` connection can
+close the enabled pair's global head only while the retained 64-point window,
+a newer same-station sample and the current rule limit together prove the
+station has recovered.
 """
 import argparse
 import copy
@@ -103,6 +115,27 @@ MAX_BACKFILL_BYTES = 8_100_000
 MAX_BACKFILL_SAMPLES = 2_000_000
 BACKFILL_READ_CHUNK = 65536
 BACKFILL_DECOMPRESS_LIMIT = MAX_BACKFILL_SAMPLES * 4
+
+# Wave forensics: one enabled (instrument, station) pair keeps at most this
+# many of the instrument's most recently accepted sampled values produced at
+# that station.  Each value is a signed big-endian 32-bit integer on disk, so
+# the live ring is below 8 MiB by itself and a pinned download evidence window
+# (same maximum size) keeps the whole wave directory below 24 MiB.
+WAVE_WINDOW = 2_000_000
+WAVE_REMOTE_WINDOW = 64
+WAVE_SEG_SAMPLES = 250_000              # 1 MiB of raw samples per segment
+WAVE_INDEX_NAME = 'index.json'
+WAVE_INDEX_TMP_NAME = 'index.tmp'
+WAVE_SEG_PREFIX = 'seg-'
+WAVE_DIR_SIZE_LIMIT = 24 * 1024 * 1024
+
+# Test-only gate on a wave batch's durable write.  When the environment
+# variable names a directory, a ``hold`` marker parks the writer after every
+# segment byte has been fsynced but before the wave index and the business
+# document are published, deterministically recreating "persistent write in
+# progress, reply not yet sent" for forced-kill recovery tests.  Production
+# never sets it.
+WAVE_HOOK_VAR = 'THRESHOLDS_WAVE_HOOK'
 
 _STATEFUL_UNHANDLED = object()
 
@@ -293,6 +326,498 @@ def receive_backfill_stream(conn, spool):
     return sum(1 for _ in iter_backfill_samples(spool))
 
 
+class WaveStore:
+    """Raw-wave forensics for one (instrument, station) pair.
+
+    The store lives in its own directory, separate from the business state
+    disk and from any relocation control directory, so its (up to ~16 MiB of)
+    sample data never counts against the state-directory budget and never
+    moves with a relocation.
+
+    On disk the store is a fixed-size ring of numbered, append-only segment
+    files of :data:`WAVE_SEG_SAMPLES` raw signed big-endian 32-bit integers
+    each, described by one atomically replaced ``index.json``.  Only accepted
+    samples whose station matches the enabled station are ever written; ids
+    earlier than enablement, ids rolled out of the window and ids the
+    instrument produced at other stations are simply absent and therefore
+    behave as coverage gaps.  Segment ids are kept verbatim, so any gap in
+    the stored id range is detectable without storing per-sample metadata.
+
+    A download first *freezes* its window: the open segment is rolled so the
+    window's bytes are immutable, the covering segments are pinned and an
+    evidence descriptor is returned.  Pinned segments are never reclaimed
+    until the download ends, which makes the later byte stream independent of
+    ring roll-over and of the alert being confirmed.  The freeze is a pure
+    index operation (no multi-megabyte copy), so it does not disturb the
+    one-second latency budget of other connections.
+    """
+
+    def __init__(self, directory, instrument, station):
+        self.dir = Path(directory)
+        self.instrument = instrument
+        self.station = station
+        self._lock = Lock()
+        # Only one download may be in flight at a time.
+        self._download_lock = Lock()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._index = self._load_index()
+        # Downloads never survive the connection they run on, so a restart
+        # always starts with no pinned evidence.
+        self._frozen = []
+
+    # ------------------------------------------------------------- index io
+
+    def _index_path(self):
+        return self.dir / WAVE_INDEX_NAME
+
+    def _load_index(self):
+        """Recover the durable wave index, discarding every partial file."""
+        # Fixed temp names from an interrupted index write are never complete
+        # documents and are simply removed; every durable index lives at the
+        # final name via an atomic replace.
+        try:
+            (self.dir / WAVE_INDEX_TMP_NAME).unlink()
+        except FileNotFoundError:
+            pass
+        path = self._index_path()
+        if not path.exists():
+            return {'segments': []}
+        try:
+            with path.open('rb') as stream:
+                doc = json.loads(stream.read())
+            if type(doc) is not dict or type(doc.get('segments')) is not list:
+                raise ValueError('corrupt wave index')
+            for seg in doc['segments']:
+                if (type(seg) is not dict
+                        or type(seg.get('g')) is not int
+                        or type(seg.get('s')) is not int
+                        or type(seg.get('n')) is not int):
+                    raise ValueError('corrupt wave index')
+        except (OSError, ValueError) as exc:
+            raise StorageRecoveryError(f'wave index unreadable: {exc}') from exc
+        return doc
+
+    def _write_index_locked(self):
+        """Atomically replace index.json; caller holds the wave lock."""
+        payload = json.dumps(
+            self._index, separators=(',', ':')).encode('utf-8')
+        tmp_path = self.dir / WAVE_INDEX_TMP_NAME
+        with tmp_path.open('wb') as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, self._index_path())
+        dir_fd = os.open(self.dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _seg_path(self, generation):
+        return self.dir / f'{WAVE_SEG_PREFIX}{generation:08d}.dat'
+
+    def _pinned_generations(self):
+        return {entry[0] for entry in self._frozen}
+
+    # ------------------------------------------------------------- recovery
+
+    def recover(self, latest_id, latest_station):
+        """Reconcile the ring against the business document after a restart.
+
+        ``latest_id`` is the instrument's latest accepted id (or 0 when it has
+        none yet) and ``latest_station`` the station that produced it.  The
+        business document is the authority on what was accepted, so any wave
+        byte above that id belongs to an interrupted batch and is trimmed; the
+        atomic index replace ordering guarantees that every index-published
+        segment only ever carries accepted ids.  Partial or orphan files left
+        by a forced kill (raw bytes durable, index never published) are
+        discarded wholesale, and any id they covered simply becomes a gap.
+        """
+        with self._lock:
+            named = {seg['g']: seg for seg in self._index['segments']}
+            # Remove every on-disk segment file the durable index does not name.
+            for entry in self.dir.glob(f'{WAVE_SEG_PREFIX}*.dat'):
+                try:
+                    token = entry.name[len(WAVE_SEG_PREFIX):-4]
+                    generation = int(token)
+                except ValueError:
+                    generation = None
+                if generation not in named:
+                    try:
+                        entry.unlink()
+                    except FileNotFoundError:
+                        pass
+
+            kept = []
+            for generation in sorted(named):
+                seg = named[generation]
+                # A zero-sample tail is left behind when a download rolled the
+                # open segment; it carries no evidence and is dropped on
+                # recovery so the next batch starts a clean tail.
+                if seg['n'] == 0:
+                    try:
+                        self._seg_path(generation).unlink()
+                    except FileNotFoundError:
+                        pass
+                    continue
+                path = self._seg_path(generation)
+                try:
+                    size = path.stat().st_size
+                except FileNotFoundError:
+                    # The bytes are gone regardless of how; dropping the
+                    # record preserves the no-wrong-bytes invariant and the id
+                    # simply reads as a coverage gap.
+                    continue
+                if size % 4:
+                    # A trailing partial word can only come from a kill inside
+                    # a raw append the index never published.
+                    path.unlink()
+                    continue
+                count = size // 4
+                if count < seg['n']:
+                    # A truncated file behind the durable index: unusable.
+                    path.unlink()
+                    continue
+                if count > seg['n']:
+                    # Bytes above the indexed count belong to an interrupted
+                    # batch: clamp the file back to its durable length.
+                    with path.open('r+b') as stream:
+                        stream.truncate(seg['n'] * 4)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                # Trim any ids above the authoritative latest accepted id.
+                if seg['s'] > latest_id:
+                    path.unlink()
+                    continue
+                if seg['s'] + seg['n'] - 1 > latest_id:
+                    keep = latest_id - seg['s'] + 1
+                    with path.open('r+b') as stream:
+                        stream.truncate(keep * 4)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    seg = dict(seg, n=keep)
+                kept.append(seg)
+            self._index['segments'] = kept
+            self._write_index_locked()
+
+    # ------------------------------------------------------------- ingestion
+
+    def append_matching(self, instrument, station, first, count, iterator):
+        """Persist one accepted delivery's values when it belongs to this pair.
+
+        Returns a batch context object whose :meth:`run` publishes the new
+        bytes together with the business transition and whose :meth:`rollback`
+        removes them on a later persist failure.  A delivery for another
+        instrument or station returns ``None`` and touches nothing, which is
+        exactly how ids sampled at other stations become coverage gaps.
+        """
+        if instrument != self.instrument or station != self.station:
+            return None
+        return _WaveBatch(self, first, iterator, count)
+
+    def make_room_locked(self, count):
+        """Evict the oldest non-pinned samples so ``count`` new ones fit.
+
+        Pinned (frozen download) segments are evidence and are never reclaimed.
+        They are accounted separately: a download can pin at most the window
+        cap, and the live (non-pinned) ring is independently trimmed back to
+        the cap so the two together never exceed twice the window — well inside
+        the wave-directory budget — regardless of how much data arrives while a
+        download is held open.  Done before a batch appends anything and
+        durably published on its own, so early roll-out is always legal (an
+        evicted id is simply a coverage gap) and a later rollback never has to
+        resurrect data.  Caller holds the wave lock.
+        """
+        segments = self._index['segments']
+        pinned = self._pinned_generations()
+        live_total = sum(seg['n'] for seg in segments
+                         if seg['g'] not in pinned)
+        budget = WAVE_WINDOW - count
+        changed = False
+        while live_total > budget:
+            # Evict from the oldest segment that is not pinned evidence.
+            candidate = None
+            for seg in segments:
+                if seg['g'] not in pinned:
+                    candidate = seg
+                    break
+            if candidate is None:
+                break
+            excess = live_total - budget
+            if excess >= candidate['n']:
+                try:
+                    self._seg_path(candidate['g']).unlink()
+                except FileNotFoundError:
+                    pass
+                live_total -= candidate['n']
+                segments.remove(candidate)
+            else:
+                path = self._seg_path(candidate['g'])
+                with path.open('r+b') as stream:
+                    stream.seek(excess * 4)
+                    tail = stream.read()
+                    stream.seek(0)
+                    stream.write(tail)
+                    stream.truncate((candidate['n'] - excess) * 4)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                candidate['s'] += excess
+                candidate['n'] -= excess
+                live_total -= excess
+            changed = True
+        if changed:
+            self._write_index_locked()
+
+    def _open_batch_locked(self, first):
+        segments = self._index['segments']
+        if segments:
+            last = segments[-1]
+            expected = last['s'] + last['n']
+            if first == expected and last['n'] < WAVE_SEG_SAMPLES:
+                return last, self._seg_path(last['g']), 'ab'
+            generation = last['g'] + 1
+        else:
+            generation = 1
+        seg = {'g': generation, 's': first, 'n': 0}
+        segments.append(seg)
+        return seg, self._seg_path(generation), 'wb'
+
+    # ------------------------------------------------------------- coverage
+
+    def covers(self, end_id, count):
+        """True when every id in ``end_id-count+1 .. end_id`` is stored.
+
+        The check is purely structural over the durable ring: an id is
+        covered iff some segment currently holds exactly that id, so pre-
+        enablement ids, rolled-out ids and ids produced at other stations all
+        read as missing without any per-sample bookkeeping.
+        """
+        start = end_id - count + 1
+        if start < 1:
+            return False
+        with self._lock:
+            return self._covers_locked(start, end_id)
+
+    def _covers_locked(self, start, end):
+        cursor = start
+        for seg in self._index['segments']:
+            seg_first = seg['s']
+            seg_last = seg['s'] + seg['n'] - 1
+            if seg_last < cursor:
+                continue
+            if seg_first > cursor:
+                return False
+            if seg_last >= end:
+                return True
+            cursor = seg_last + 1
+        return False
+
+    # ------------------------------------------------------------- downloads
+
+    def begin_download(self):
+        """Take the single in-flight download slot without blocking."""
+        return self._download_lock.acquire(blocking=False)
+
+    def end_download(self):
+        """Release the download slot and unpin its evidence generations."""
+        with self._lock:
+            self._frozen.clear()
+            self.make_room_locked(0)
+        self._download_lock.release()
+
+    def freeze(self, end_id, count):
+        """Pin the evidence window for an in-flight download.
+
+        Returns a descriptor ``(first_id, [(generation, byte_start,
+        byte_end), ...])`` whose slices, concatenated, are the ``count`` raw
+        values in id order.  Raises :class:`ProtocolError` ``wave_missing``
+        when any id of the window is not currently covered.  The caller must
+        already hold the single download slot.
+        """
+        first_id = end_id - count + 1
+        if first_id < 1:
+            raise ProtocolError('wave_missing')
+        with self._lock:
+            if not self._covers_locked(first_id, end_id):
+                raise ProtocolError('wave_missing')
+            # Roll the open segment so every evidence byte belongs to a file
+            # that no later append can mutate; the new empty tail segment is
+            # what subsequent samples extend.
+            segments = self._index['segments']
+            tail = segments[-1]
+            if tail['n'] >= WAVE_SEG_SAMPLES:
+                tail = {'g': tail['g'] + 1, 's': tail['s'] + tail['n'], 'n': 0}
+                segments.append(tail)
+                self._write_index_locked()
+            elif tail['n'] == 0:
+                pass
+            else:
+                rolled = {'g': tail['g'] + 1,
+                          's': tail['s'] + tail['n'], 'n': 0}
+                segments.append(rolled)
+                tail = rolled
+                self._write_index_locked()
+
+            pieces = []
+            remaining = count
+            cursor_end = end_id
+            for seg in reversed(segments):
+                if remaining == 0:
+                    break
+                seg_first = seg['s']
+                seg_last = seg['s'] + seg['n'] - 1
+                # Intersect this segment with the still-needed id range
+                # [cursor_end - remaining + 1, cursor_end].
+                take_first = max(seg_first, cursor_end - remaining + 1)
+                take_last = min(seg_last, cursor_end)
+                if take_first > take_last:
+                    continue
+                byte_start = (take_first - seg_first) * 4
+                byte_end = (take_last - seg_first + 1) * 4
+                pieces.append((seg['g'], byte_start, byte_end))
+                remaining -= take_last - take_first + 1
+                cursor_end = take_first - 1
+            if remaining:
+                raise ProtocolError('wave_missing')
+            pieces.reverse()
+            self._frozen = [(generation, None, None)
+                            for generation, _, _ in pieces]
+            return first_id, pieces
+
+    def stream_pieces(self, pieces, write):
+        """Send a frozen descriptor's raw bytes through ``write`` in order."""
+        for generation, byte_start, byte_end in pieces:
+            path = self._seg_path(generation)
+            with path.open('rb') as stream:
+                stream.seek(byte_start)
+                left = byte_end - byte_start
+                while left:
+                    chunk = stream.read(min(65536, left))
+                    if not chunk:
+                        raise StorageRecoveryError(
+                            'wave evidence disappeared mid-download')
+                    write(chunk)
+                    left -= len(chunk)
+
+    def directory_bytes(self):
+        """Apparent size of every regular file in the wave directory."""
+        total = 0
+        for entry in self.dir.iterdir():
+            if entry.is_file():
+                total += entry.stat().st_size
+        return total
+
+
+class _WaveBatch:
+    """One accepted delivery's wave write, committed or rolled back as a unit.
+
+    The ring is trimmed (and that trim durably published) before any new byte
+    is appended.  The raw segment bytes are then fsynced while holding the
+    wave lock, and only afterwards is the wave index published.  The business
+    document is written last of all by the caller.  A forced kill can
+    therefore leave an unpublished partial segment (discarded on recovery) or
+    published wave bytes whose ids never exceed the business document's
+    latest accepted id — never an id the business side never accepted.
+
+    On a later business-persist failure :meth:`rollback` reverses exactly the
+    files this batch touched, using the pre-batch lengths captured before the
+    first write.
+    """
+
+    __slots__ = ('store', 'first', 'iterator', 'count', 'touched')
+
+    def __init__(self, store, first, iterator, count):
+        self.store = store
+        self.first = first
+        self.iterator = iterator
+        self.count = count
+        # generation -> segment length in samples before this batch touched it
+        self.touched = {}
+
+    def run(self):
+        """Trim the ring, append every value and publish the wave index."""
+        store = self.store
+        with store._lock:
+            # Publish the trim first so a later rollback never has to
+            # resurrect evicted samples and the ring never exceeds the cap.
+            store.make_room_locked(self.count)
+            seg, path, mode = store._open_batch_locked(self.first)
+            handle = open(path, mode)
+            try:
+                for value in self.iterator:
+                    if seg['n'] >= WAVE_SEG_SAMPLES:
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                        handle.close()
+                        generation = seg['g'] + 1
+                        last = store._index['segments'][-1]
+                        seg = {'g': generation,
+                               's': last['s'] + last['n'], 'n': 0}
+                        store._index['segments'].append(seg)
+                        path = store._seg_path(generation)
+                        handle = open(path, 'wb')
+                    if seg['g'] not in self.touched:
+                        self.touched[seg['g']] = seg['n']
+                    handle.write(struct.pack('>i', value))
+                    seg['n'] += 1
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                handle.close()
+            # Deterministic forced-kill point for the acceptance recovery
+            # test: the raw bytes are durable but the index is not published
+            # yet and no business reply has been sent.
+            self._kill_gate()
+            store._write_index_locked()
+
+    @staticmethod
+    def _kill_gate():
+        hook = os.environ.get(WAVE_HOOK_VAR)
+        if not hook:
+            return
+        hook_dir = Path(hook)
+        hold = hook_dir / 'hold'
+        if not hold.exists():
+            return
+        end = time.monotonic() + 30
+        while hold.exists() and time.monotonic() < end:
+            time.sleep(0.005)
+
+    def rollback(self):
+        """Undo exactly the files this batch created or extended.
+
+        The durable wave index never named this batch (its publish is the last
+        wave step and is paired with the business commit), so restoring the
+        captured pre-batch file lengths and re-publishing the in-memory view
+        with this batch's generations removed returns the ring to its state at
+        batch entry; the earlier trim stays durably in force, which is legal.
+        """
+        store = self.store
+        with store._lock:
+            for generation, prior_length in self.touched.items():
+                path = store._seg_path(generation)
+                if prior_length == 0:
+                    try:
+                        path.unlink()
+                    except FileNotFoundError:
+                        pass
+                else:
+                    with path.open('r+b') as stream:
+                        stream.truncate(prior_length * 4)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+            surviving = []
+            for seg in store._index['segments']:
+                prior = self.touched.get(seg['g'])
+                if prior is None:
+                    surviving.append(seg)
+                elif prior > 0:
+                    seg['n'] = prior
+                    surviving.append(seg)
+            store._index['segments'] = surviving
+            store._write_index_locked()
+
+
 class StateStore:
     """Persistent state for the retryable submit/alert/audit protocol.
 
@@ -316,7 +841,8 @@ class StateStore:
     """
 
     def __init__(self, primary_dir, standby_dir=None, route_dir=None,
-                 desks=None):
+                 desks=None, wave_dir=None, wave_instrument=None,
+                 wave_station=None):
         self.primary_dir = Path(primary_dir)
         # ``dir`` keeps naming the disk that originally owned the service;
         # ``active_dir`` names the one currently eligible to take business.
@@ -324,6 +850,11 @@ class StateStore:
         self.standby_dir = Path(standby_dir) if standby_dir is not None else None
         self.route_dir = Path(route_dir) if route_dir is not None else None
         self._relocation_enabled = self.standby_dir is not None
+        # Optional raw-wave forensics for one (instrument, station) pair.  Its
+        # directory is disjoint from every business/control directory and its
+        # files never move with a relocation.
+        self.wave = (WaveStore(wave_dir, wave_instrument, wave_station)
+                     if wave_dir is not None else None)
         # The desk roster requested on this command line.  A directory that
         # already carries state owns its own roster, which is reused on every
         # restart; the command line only seeds a brand-new directory.
@@ -352,6 +883,13 @@ class StateStore:
         # of these at the standby before the first request is served.
         self.active_dir = self.primary_dir
         self.state = self._open_storage()
+        if self.wave is not None:
+            # Reconcile the wave ring against the authoritative business
+            # document before the first sample is collected on this run.
+            device = self.state['devices'].get(self.wave.instrument)
+            latest_id = device['id'] if device is not None else 0
+            latest_station = device['station'] if device is not None else None
+            self.wave.recover(latest_id, latest_station)
 
     # ----------------------------------------------------------- storage open
 
@@ -597,6 +1135,28 @@ class StateStore:
 
     # ------------------------------------------------------------- submit
 
+    def _run_wave_batch(self, instrument, station, first, count, iterator):
+        """Run the matching wave write and roll it back on any failure.
+
+        Returns the batch context (or ``None`` when the delivery does not
+        belong to the enabled pair).  A failure while writing the raw bytes
+        or publishing the wave index is treated like a failed business
+        commit: every touched segment is restored so the request stays
+        all-or-nothing and the caller can reject it cleanly.
+        """
+        if self.wave is None:
+            return None
+        batch = self.wave.append_matching(
+            instrument, station, first, count, iterator)
+        if batch is None:
+            return None
+        try:
+            batch.run()
+        except OSError:
+            batch.rollback()
+            raise
+        return batch
+
     def submit(self, payload, rules):
         """Adjudicate one submit; return the wire reply dict.
 
@@ -661,7 +1221,19 @@ class StateStore:
             if alert:
                 self.state['queue'].append({'offset': offset, 'event': reply})
 
-            self._persist_locked()
+            # Forensics first: the raw bytes and wave index are durable before
+            # the business document, so an accepted id always has its value
+            # recorded and a kill can never publish a value the business side
+            # did not accept.  A later persist failure rolls the wave write
+            # back so the whole request stays all-or-nothing.
+            wave_batch = self._run_wave_batch(
+                instrument, station, number, 1, iter((value,)))
+            try:
+                self._persist_locked()
+            except OSError:
+                if wave_batch is not None:
+                    wave_batch.rollback()
+                raise
             return copy.deepcopy(reply)
 
     # ------------------------------------------------------------- backfill
@@ -777,7 +1349,20 @@ class StateStore:
                     'offset': last_offset,
                 },
             }
-            self._persist_locked()
+            # Raw-wave forensics for the enabled pair: a fresh bounded pass
+            # over the immutable spool, durable before the business document.
+            # A wave or business persist failure rolls the wave write back so
+            # the batch rejection stays all-or-nothing.
+            spool.seek(0)
+            wave_batch = self._run_wave_batch(
+                instrument, station, first, count,
+                iter_backfill_samples(spool))
+            try:
+                self._persist_locked()
+            except OSError:
+                if wave_batch is not None:
+                    wave_batch.rollback()
+                raise
 
         return {
             'backfilled': count,
@@ -876,6 +1461,109 @@ class StateStore:
                 self._persist_locked()
                 return number
             raise ProtocolError('out_of_order')
+
+    # ------------------------------------------------------- wave forensics
+
+    def _find_pending_alert(self, offset):
+        """Return the queue item whose global offset is ``offset`` or None."""
+        for item in self.state['queue']:
+            if item['offset'] == offset:
+                return item
+        return None
+
+    def wave_alert(self, offset):
+        """Resolve a pending wave request to its enabling-pair alert.
+
+        Returns the alert's original submit reply when it is still pending and
+        belongs to the enabled (instrument, station) pair; raises
+        ``unknown_wave`` otherwise (no such pending alert, or one owned by a
+        different instrument/station).
+        """
+        with self._lock:
+            item = self._find_pending_alert(offset)
+            if item is None:
+                raise ProtocolError('unknown_wave')
+            event = item['event']
+            if (event['instrument'] != self.wave.instrument
+                    or event['station'] != self.wave.station):
+                raise ProtocolError('unknown_wave')
+            return copy.deepcopy(event)
+
+    def remote_ack(self, offset, rules):
+        """Remote case-closing of the global head from the duty connection.
+
+        Only the current global queue head may be confirmed and only when it
+        belongs to the enabled (instrument, station) pair; every other number
+        keeps the original global ``ack`` error semantics except that a
+        different instrument's head reads ``unknown_wave``.  A legal repeat of
+        the most recent successful global confirm returns its original receipt
+        unchanged.
+
+        Recovery is accepted only when (1) the 64-sample window ending at the
+        alert's own id is fully inside the current retained wave coverage,
+        (2) the instrument's latest accepted id is later than the alert and
+        still maps to the enabled station, and (3) that latest value is below
+        the station's current rule limit — a station the current revision no
+        longer carries is ``not_recovered`` rather than a rule error.
+        """
+        if type(offset) is not int or isinstance(offset, bool):
+            raise ValueError('remote_ack requires a positive integer')
+        if offset <= 0:
+            raise ProtocolError('out_of_order')
+
+        with self._lock:
+            # Lost-reply retry: the most recent successful global confirm
+            # (whether done through ack or remote_ack) always replays.
+            if offset == self.state['last_acked']:
+                return offset
+            queue = self.state['queue']
+            if not queue or queue[0]['offset'] != offset:
+                # The requested offset is not the current head.  When that
+                # head belongs to a different instrument/station the pair has
+                # no case here (unknown_wave); every other non-head number
+                # keeps the original global ordering error.
+                head = queue[0] if queue else None
+                if (head is not None
+                        and (head['event']['instrument']
+                             != self.wave.instrument
+                             or head['event']['station']
+                             != self.wave.station)):
+                    raise ProtocolError('unknown_wave')
+                raise ProtocolError('out_of_order')
+
+            head = queue[0]
+            event = head['event']
+            if (event['instrument'] != self.wave.instrument
+                    or event['station'] != self.wave.station):
+                raise ProtocolError('unknown_wave')
+            if offset in self._ack_pending.values():
+                raise ProtocolError('ack_pending')
+
+            alert_id = event['id']
+            station = event['station']
+            device = self.state['devices'].get(self.wave.instrument)
+            # The retained 64-point window ending at the alert id.
+            if not self.wave.covers(alert_id, WAVE_REMOTE_WINDOW):
+                raise ProtocolError('wave_missing')
+            # The instrument must have produced a newer accepted sample that
+            # still belongs to the enabled station.
+            if device is None or device['id'] <= alert_id \
+                    or device['station'] != self.wave.station:
+                raise ProtocolError('not_recovered')
+            limit = rules.limits.get(station)
+            # A rule revision that retired the station cannot prove recovery.
+            if limit is None:
+                raise ProtocolError('not_recovered')
+            if device['value'] >= limit:
+                raise ProtocolError('not_recovered')
+
+            # All evidence holds: consume the alert exactly like a global ack.
+            queue.pop(0)
+            self.state['last_acked'] = offset
+            if station in self.state['desks']:
+                self.state['last_ack_at'][station] = offset
+            self._persist_locked()
+            return offset
 
     def ack_at(self, station, number):
         """Confirm this station's queue head from its own duty desk.
@@ -1485,6 +2173,12 @@ class Session(StreamRequestHandler):
                 if store is not None and self._is_backfill_line(raw):
                     self.serve_backfill(raw, store)
                     return
+                # A wave download likewise owns its dedicated connection and
+                # speaks one JSON line followed by raw big-endian bytes.
+                if (store is not None and store.wave is not None
+                        and self._is_wave_line(raw)):
+                    self.serve_wave(raw, store)
+                    return
                 if len(raw) > MAX_LINE or not raw.endswith(b'\n'):
                     return
                 try:
@@ -1573,6 +2267,88 @@ class Session(StreamRequestHandler):
             pass
 
     @staticmethod
+    def _is_wave_line(raw):
+        """Recognize a wave download opening line without trusting its shape."""
+        if len(raw) > MAX_LINE or not raw.endswith(b'\n'):
+            return b'"wave"' in raw[:MAX_LINE + 1]
+        try:
+            request = json.loads(raw)
+        except ValueError:
+            return False
+        return type(request) is dict and 'wave' in request
+
+    @staticmethod
+    def _validate_wave_request(raw):
+        """Validate the ``{"wave": {"offset": n, "count": k}}`` opening line."""
+        try:
+            request = json.loads(raw)
+        except ValueError as exc:
+            raise ProtocolError('invalid_wave') from exc
+        if type(request) is not dict or set(request) != {'wave'}:
+            raise ProtocolError('invalid_wave')
+        payload = request['wave']
+        if type(payload) is not dict or set(payload) != {'offset', 'count'}:
+            raise ProtocolError('invalid_wave')
+        offset, count = payload['offset'], payload['count']
+        # Booleans are ints in Python but are never legal wire integers.
+        if (type(offset) is not int or isinstance(offset, bool)
+                or not 1 <= offset <= MAX_ID):
+            raise ProtocolError('invalid_wave')
+        if (type(count) is not int or isinstance(count, bool)
+                or not 1 <= count <= WAVE_WINDOW):
+            raise ProtocolError('invalid_wave')
+        return offset, count
+
+    def serve_wave(self, raw, store):
+        """Serve one forensic wave download on its dedicated connection.
+
+        Only one download may be in flight; the slot is taken before the
+        evidence window is frozen and released as soon as the reader goes
+        away, so a disconnect frees it immediately.  ``ready`` pins an
+        immutable copy of the window: later confirms, roll-over and restarts
+        cannot alter the bytes that follow.
+
+        Request legality is established before the single download slot is
+        touched, so a malformed, unknown or uncovered request answers its own
+        error even while another download is held; only an otherwise legal
+        download ever observes ``wave_busy``.
+        """
+        wave = store.wave
+        try:
+            offset, count = self._validate_wave_request(raw)
+            # Resolve the alert before touching the slot: a missing or foreign
+            # alert is unknown_wave regardless of download traffic.
+            event = store.wave_alert(offset)
+            # Pre-check coverage while no evidence is pinned; freeze()
+            # re-checks atomically under the wave lock below.
+            if not wave.covers(event['id'], count):
+                self._safe_reply({'error': 'wave_missing'})
+                return
+            if not wave.begin_download():
+                self._safe_reply({'error': 'wave_busy'})
+                return
+            try:
+                first_id, pieces = wave.freeze(event['id'], count)
+                # Flush the ready line immediately so the reader can observe
+                # it (and pause) before the raw body starts streaming.
+                self._send_reply(
+                    {'wave': 'ready', 'first': first_id, 'count': count})
+                # The pinned descriptor is independent of ring roll-over and
+                # of the alert being confirmed while the bytes are in flight.
+                # Write the body straight to the raw socket (not the buffered
+                # wfile) so a paused reader applies real back-pressure and the
+                # download slot stays held until the bytes are delivered.
+                wave.stream_pieces(pieces, self.connection.sendall)
+            finally:
+                wave.end_download()
+        except ProtocolError as exc:
+            self._safe_reply({'error': exc.code})
+        except OSError:
+            # The reader paused or vanished; its slot is released above and
+            # any partially sent download is simply abandoned.
+            pass
+
+    @staticmethod
     def _desk_station(payload):
         """Validate the ``{"next_at": STATION}`` inner value's shape."""
         if type(payload) is not str or not NAME.fullmatch(payload):
@@ -1612,6 +2388,13 @@ class Session(StreamRequestHandler):
 
         if keys == {'ack'}:
             return {'acked': store.ack(request['ack'])}
+
+        if keys == {'remote_ack'}:
+            number = request['remote_ack']
+            if type(number) is not int or isinstance(number, bool) \
+                    or number <= 0:
+                raise ValueError('remote_ack requires a positive integer')
+            return {'acked': store.remote_ack(number, rules)}
 
         if keys == {'next_at'}:
             return {'event': store.next_at(
@@ -1715,6 +2498,16 @@ def main():
                              '(repeatable, at most 16 distinct stations); only '
                              'seeds a brand-new --state-dir and is reused from '
                              'the persisted roster on later restarts')
+    parser.add_argument('--wave-dir', type=Path, default=None,
+                        help='enable raw-wave forensics in DIR for one '
+                             'instrument/station pair; disjoint from the '
+                             'business and relocation control directories')
+    parser.add_argument('--wave-instrument', default=None,
+                        help='instrument whose accepted samples the wave '
+                             'store records (requires --wave-dir)')
+    parser.add_argument('--wave-station', default=None,
+                        help='station whose accepted samples the wave store '
+                             'records (requires --wave-dir)')
     args = parser.parse_args()
 
     standby, route = args.standby_state_dir, args.state_route_dir
@@ -1733,10 +2526,39 @@ def main():
     if len(args.desk_station) > MAX_DESKS:
         parser.error(f'at most {MAX_DESKS} desk stations may be registered')
 
+    if args.wave_dir is not None:
+        if args.state_dir is None:
+            parser.error('--wave-dir requires --state-dir')
+        if args.wave_instrument is None or args.wave_station is None:
+            parser.error('--wave-dir requires both --wave-instrument and '
+                         '--wave-station')
+        if not NAME.fullmatch(args.wave_instrument):
+            parser.error('wave instrument must match [a-z0-9_-]{1,32}')
+        if not NAME.fullmatch(args.wave_station):
+            parser.error('wave station must match [a-z0-9_-]{1,32}')
+    elif args.wave_instrument is not None or args.wave_station is not None:
+        parser.error('--wave-instrument and --wave-station require --wave-dir')
+
+    # The wave directory must be disjoint from the business disk and the
+    # relocation control directories; none may contain another.
+    if args.wave_dir is not None:
+        wave_resolved = args.wave_dir.resolve()
+        business_dirs = [args.state_dir.resolve()]
+        if standby is not None:
+            business_dirs += [standby.resolve(), route.resolve()]
+        for other in business_dirs:
+            if (other == wave_resolved or other in wave_resolved.parents
+                    or wave_resolved in other.parents):
+                parser.error('--wave-dir must be disjoint from the state and '
+                             'relocation control directories')
+
     try:
         store = StateStore(args.state_dir, standby_dir=standby,
                            route_dir=route,
-                           desks=args.desk_station) \
+                           desks=args.desk_station,
+                           wave_dir=args.wave_dir,
+                           wave_instrument=args.wave_instrument,
+                           wave_station=args.wave_station) \
             if args.state_dir is not None else None
     except (StorageRecoveryError, ValueError) as exc:
         print(f'gateway refused to start: {exc}', file=sys.stderr)
